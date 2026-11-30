@@ -298,20 +298,7 @@ def estimate_3d_pose(depth_crop, mask_crop, x1, y1, fx, fy, cx, cy,
         _range_sides = (side_a, side_b, L_min, L_max, W_min, W_max)
 
     if bbox_xz is None:
-        if class_dims is not None:
-            # Yaw estimation failed but we know the object's dimensions.
-            # Fall back to the point-cloud centroid and class dims at yaw=0
-            # so the user gets a correctly-sized box to adjust rather than a
-            # useless sub-centimetre box.
-            L, W, _H = class_dims
-            long_dim  = max(L, W)
-            short_dim = min(L, W)
-            center_x  = float(np.median(Xs))
-            center_z  = float(np.median(Zs))
-            yaw       = 0.0
-        else:
-            long_dim = short_dim = 0.0
-            center_x = center_z = 0.0
+        raise ValueError("Not enough depth points to estimate orientation — no 3D BB created")
     elif class_dims is not None:
         L, W, _H = class_dims
         # _H may be a (H_min, H_max) range tuple — use the midpoint for volume check.
