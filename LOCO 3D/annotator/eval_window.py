@@ -196,32 +196,62 @@ def compute_metrics(gt_by_frame: dict, pred_by_frame: dict,
 
         results[key] = ap_per_class
 
-    # ATE and AOE on matched pairs at iou_thresh
+    # ATE and AOE: prefer annotation_id direct matching (GT-mask methods),
+    # fall back to IoU-based matching for methods without annotation_id.
     ate_vals, aoe_vals = [], []
-    for fid, gts in gt_by_frame.items():
-        preds = pred_by_frame.get(fid, [])
-        matched_gt = set()
-        for p in sorted(preds, key=lambda x: -x.get("score", 0)):
-            best_iou, best_gi = 0.0, -1
-            for gi, gt in enumerate(gts):
-                if gi in matched_gt:
+
+    # Check if predictions include annotation_id (GT-mask based method)
+    any_ann_id = any(
+        p.get("annotation_id") is not None
+        for preds in pred_by_frame.values() for p in preds
+    )
+
+    if any_ann_id:
+        # Direct 1-to-1 matching by annotation_id — no IoU threshold needed
+        for fid, gts in gt_by_frame.items():
+            preds = pred_by_frame.get(fid, [])
+            gt_by_ann_id = {gt.get("annotation_id"): gt for gt in gts
+                            if gt.get("annotation_id") is not None}
+            for p in preds:
+                ann_id = p.get("annotation_id")
+                gt = gt_by_ann_id.get(ann_id)
+                if gt is None:
                     continue
-                if gt.get("category_id") != p.get("category_id"):
-                    continue
-                iou = iou_3d(p["bbox_3d"], gt["bbox_3d"])
-                if iou > best_iou:
-                    best_iou, best_gi = iou, gi
-            if best_iou >= iou_thresh and best_gi >= 0:
-                matched_gt.add(best_gi)
                 pc = p["bbox_3d"]["center"]
-                gc = gts[best_gi]["bbox_3d"]["center"]
-                ate_vals.append(math.sqrt((pc["x"]-gc["x"])**2 +
-                                          (pc["y"]-gc["y"])**2 +
-                                          (pc["z"]-gc["z"])**2))
+                gc = gt["bbox_3d"]["center"]
+                ate_vals.append(math.sqrt((pc.get("x",0)-gc.get("x",0))**2 +
+                                          (pc.get("y",0)-gc.get("y",0))**2 +
+                                          (pc.get("z",0)-gc.get("z",0))**2))
                 py = p["bbox_3d"].get("yaw", 0.0)
-                gy = gts[best_gi]["bbox_3d"].get("yaw", 0.0)
+                gy = gt["bbox_3d"].get("yaw", 0.0)
                 diff = abs(py - gy) % math.pi
                 aoe_vals.append(min(diff, math.pi - diff))
+    else:
+        # IoU-based matching fallback
+        for fid, gts in gt_by_frame.items():
+            preds = pred_by_frame.get(fid, [])
+            matched_gt = set()
+            for p in sorted(preds, key=lambda x: -x.get("score", 0)):
+                best_iou, best_gi = 0.0, -1
+                for gi, gt in enumerate(gts):
+                    if gi in matched_gt:
+                        continue
+                    if gt.get("category_id") != p.get("category_id"):
+                        continue
+                    iou = iou_3d(p["bbox_3d"], gt["bbox_3d"])
+                    if iou > best_iou:
+                        best_iou, best_gi = iou, gi
+                if best_iou >= iou_thresh and best_gi >= 0:
+                    matched_gt.add(best_gi)
+                    pc = p["bbox_3d"]["center"]
+                    gc = gts[best_gi]["bbox_3d"]["center"]
+                    ate_vals.append(math.sqrt((pc.get("x",0)-gc.get("x",0))**2 +
+                                              (pc.get("y",0)-gc.get("y",0))**2 +
+                                              (pc.get("z",0)-gc.get("z",0))**2))
+                    py = p["bbox_3d"].get("yaw", 0.0)
+                    gy = gts[best_gi]["bbox_3d"].get("yaw", 0.0)
+                    diff = abs(py - gy) % math.pi
+                    aoe_vals.append(min(diff, math.pi - diff))
 
     results["ate"]       = float(np.mean(ate_vals)) if ate_vals else float("nan")
     results["aoe"]       = float(np.mean(aoe_vals)) if aoe_vals else float("nan")

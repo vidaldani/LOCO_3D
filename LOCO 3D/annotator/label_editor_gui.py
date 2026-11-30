@@ -2497,10 +2497,16 @@ class LabelEditorWindow(QMainWindow):
                     with open(ann_path) as f:
                         doc = json.load(f)
                     for ann in doc.get("annotations", []):
-                        b = ann.get("bbox_3d", {})
-                        cen  = b.get("center", {})
+                        b = ann.get("bbox_3d")
+                        if not b:
+                            continue
                         dims = b.get("dimensions", {})
+                        # Skip dummy/invalid annotations with zero dimensions
+                        if max(dims.get("length", 0), dims.get("width", 0), dims.get("height", 0)) == 0:
+                            continue
+                        cen = b.get("center", {})
                         self._eval_gt_objects.append({
+                            "annotation_id": ann.get("id"),
                             "category_id": ann.get("category_id", 0),
                             "bbox_3d": {
                                 "center":     {"x": cen.get("x",0), "y": cen.get("y",0), "z": cen.get("z",0)},
@@ -2546,10 +2552,19 @@ class LabelEditorWindow(QMainWindow):
         self._eval_cmp_table.setFixedHeight(h)
 
     def _eval_best_pred(self, gt_idx: int, preds: list) -> dict | None:
-        from eval_window import iou_3d
         if gt_idx >= len(self._eval_gt_objects):
             return None
         gt = self._eval_gt_objects[gt_idx]
+        gt_ann_id = gt.get("annotation_id")
+
+        # Prefer direct annotation_id match (GT-mask methods provide 1-to-1 correspondence)
+        if gt_ann_id is not None:
+            for p in preds:
+                if p.get("annotation_id") == gt_ann_id:
+                    return p
+
+        # Fallback: IoU-based matching for methods that don't have annotation_id
+        from eval_window import iou_3d
         thresh = self._eval_iou_spin.value()
         best, best_iou = None, 0.0
         for p in preds:
@@ -3031,12 +3046,19 @@ class LabelEditorWindow(QMainWindow):
                     doc = json.load(f)
                 gt_all[fid] = []
                 for ann in doc.get("annotations", []):
-                    b = ann.get("bbox_3d", {})
+                    b = ann.get("bbox_3d")
+                    if not b:
+                        continue
+                    dims = b.get("dimensions", {})
+                    # Skip dummy annotations with zero dimensions
+                    if max(dims.get("length", 0), dims.get("width", 0), dims.get("height", 0)) == 0:
+                        continue
                     gt_all[fid].append({
+                        "annotation_id": ann.get("id"),
                         "category_id": ann.get("category_id", 0),
                         "bbox_3d": {
                             "center":     b.get("center", {}),
-                            "dimensions": b.get("dimensions", {}),
+                            "dimensions": dims,
                             "yaw":        b.get("yaw", 0.0),
                         },
                     })

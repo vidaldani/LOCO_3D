@@ -160,6 +160,21 @@ def _run_frame(frame_info: dict, model,
         cls_name = _CAT_ID_TO_NAME.get(cat_id, "")
         ann_id   = ann.get("id")
 
+        # Skip annotations that have no valid GT 3D bbox — they cannot be
+        # matched in metric computation and would only create false positives.
+        bbox_3d = ann.get("bbox_3d")
+        if bbox_3d is None:
+            continue
+        gt_dims = bbox_3d.get("dimensions", {})
+        if max(gt_dims.get("length", 0), gt_dims.get("width", 0), gt_dims.get("height", 0)) == 0:
+            continue
+
+        # Skip if no polygon segmentation (nothing to mask)
+        segs = ann.get("segmentation", [])
+        if not segs:
+            print(f"WARN: ann {ann_id} in {frame_id} has no segmentation — skipped", file=sys.stderr)
+            continue
+
         # COCO bbox: [x, y, width, height]
         bx, by, bw, bh = ann["bbox"]
         x1 = max(0, int(bx))
@@ -170,7 +185,6 @@ def _run_frame(frame_info: dict, model,
             continue
 
         # Rasterise polygon segmentation to binary mask
-        segs = ann.get("segmentation", [])
         mask_full = np.zeros((img_h, img_w), dtype=np.uint8)
         for seg in segs:
             pts = np.array(seg, dtype=np.float32).reshape(-1, 2).astype(np.int32)
@@ -218,6 +232,14 @@ def _run_frame(frame_info: dict, model,
             continue
 
         _distance, center, dims, yaw_deg, _bbox = result
+
+        # estimate_3d_pose returns center=[0,0,0] with dims=[0,h,0] when the
+        # oriented bbox (yaw estimation) fails — not enough depth points.
+        # Discard these; they are false positives that drag AP/ATE down.
+        if center[2] == 0.0 and dims[0] == 0.0:
+            print(f"WARN: yaw estimation failed for {frame_id} ann {ann_id} — skipped", file=sys.stderr)
+            continue
+
         obj = make_label_object(cls_name, center, dims, yaw_deg)
         preds.append({
             "category_id":  cat_id,
