@@ -92,6 +92,11 @@ DEFAULT_DIMENSIONS = {
     "forklift":           {"length": 2.800, "width": 1.300, "height": 2.150},
     "pallet truck":       {"length": 1.800, "width": 0.550, "height": 1.200},
 }
+# Minimum dimensions per class (used to validate measured footprint)
+_DIMS_MIN = {
+    "pallet":   (1.000, 0.700, 0.144),
+    "stillage": (1.050, 0.680, 0.400),
+}
 
 
 _YOLO_TO_COCO_NAME: dict[str, str] = {}
@@ -113,8 +118,10 @@ def _class_dims_for(cls_name: str):
         return None
     return (d["length"], d["width"], d["height"])
 
-# Classes whose size is not fixed but bounded — ((L_min,L_max),(W_min,W_max), H)
+# Classes whose size is not fixed but bounded — ((L_min,L_max),(W_min,W_max), H_or_(Hmin,Hmax))
 _DIMS_RANGE: dict[str, tuple] = {
+    "pallet":             ((1.000, 1.200), (0.700, 0.800), 0.144),
+    "stillage":           ((1.050, 1.200), (0.680, 0.800), (0.400, 0.970)),
     "small_load_carrier": ((0.400, 0.600), (0.300, 0.400), (0.147, 0.280)),
 }
 
@@ -398,6 +405,58 @@ def build_pv_bbox(obj) -> tuple[pv.PolyData, tuple]:
 
 _METHOD_COLORS = ["#00BFFF", "#FF8C00", "#DA70D6", "#7CFC00", "#FF6347"]
 
+
+def _lighter_shade(color: tuple, amount: float = 0.28) -> tuple:
+    """Return a lighter version of a (r,g,b) float tuple by blending toward white."""
+    return tuple(min(1.0, c + amount) for c in color)
+
+
+def _make_dashed_lines(mesh: pv.PolyData,
+                       dash_m: float = 0.03, gap_m: float = 0.03) -> pv.PolyData:
+    """Return a new PolyData with fixed-length physical dashes (dash_m on, gap_m off)."""
+    pts = mesh.points
+    cells = mesh.lines
+    new_pts: list = []
+    new_lines: list = []
+    cycle = dash_m + gap_m
+    i = 0
+    while i < len(cells):
+        n = int(cells[i]); i += 1
+        seg = [int(cells[i + j]) for j in range(n)]
+        i += n
+        for k in range(len(seg) - 1):
+            p0 = pts[seg[k]]
+            p1 = pts[seg[k + 1]]
+            d = p1 - p0
+            length = float(np.linalg.norm(d))
+            if length < 1e-6:
+                continue
+            direction = d / length
+            t = 0.0
+            while t < length:
+                t_end = min(t + dash_m, length)
+                base = len(new_pts)
+                new_pts += [p0 + direction * t, p0 + direction * t_end]
+                new_lines += [2, base, base + 1]
+                t += cycle
+    if not new_pts:
+        return mesh
+    dm = pv.PolyData()
+    dm.points = np.array(new_pts, dtype=np.float32)
+    dm.lines  = np.array(new_lines, dtype=np.int64)
+    return dm
+
+
+def _scene_up_vec(axes: dict) -> np.ndarray:
+    """Return the world-space 'up' unit vector given dataset_axes dict."""
+    _v = {"x": np.array([1,0,0]), "y": np.array([0,1,0]), "z": np.array([0,0,1])}
+    up = next((k for k, v in axes.items() if v == "up"), None)
+    dn = next((k for k, v in axes.items() if v == "down"), None)
+    if up: return  _v[up].copy()
+    if dn: return -_v[dn].copy()
+    return np.array([0, -1, 0])  # default: Kinect Y-down → scene-up = -Y
+
+
 def _pred_bbox_to_pv_mesh(pred: dict) -> pv.PolyData:
     """Convert eval prediction bbox_3d dict to a PyVista wireframe mesh."""
     b = pred["bbox_3d"]
@@ -545,8 +604,31 @@ _SPIN_CFG = {
 # ---------------------------------------------------------------------------
 # User-management helpers
 # ---------------------------------------------------------------------------
+_PBKDF2_ITERS = 200_000
+
+
 def _hash_pw(pw: str) -> str:
-    return hashlib.sha256(pw.encode("utf-8")).hexdigest()
+    """Salted PBKDF2-SHA256 hash, safe to store in the git-tracked users.json."""
+    salt = os.urandom(16)
+    dk = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt, _PBKDF2_ITERS)
+    return f"pbkdf2_sha256${_PBKDF2_ITERS}${salt.hex()}${dk.hex()}"
+
+
+def _verify_pw(pw: str, stored: str) -> bool:
+    """Check pw against a stored hash (PBKDF2 format, or legacy unsalted SHA-256)."""
+    import hmac as _hmac
+    if not stored:
+        return False
+    if stored.startswith("pbkdf2_sha256$"):
+        try:
+            _, iters, salt_hex, dk_hex = stored.split("$")
+            dk = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"),
+                                     bytes.fromhex(salt_hex), int(iters))
+            return _hmac.compare_digest(dk.hex(), dk_hex)
+        except Exception:
+            return False
+    legacy = hashlib.sha256(pw.encode("utf-8")).hexdigest()
+    return _hmac.compare_digest(legacy, stored)
 
 
 def _migrate_users_format(stored: dict) -> list:
@@ -577,10 +659,10 @@ def _users_path(root: str) -> str:
 def _load_project_users(root: str) -> list | None:
     """Return list of user dicts for this project, or None if none configured.
 
-    User list (username + role) is stored in <dataset_root>/users.json so it
-    travels with the git repo and is shared across all annotators.
-    Password hashes are kept in the local project file only (private per machine)
-    and merged in at load time.
+    User list (username, role and salted password hash) is stored in
+    <dataset_root>/users.json so it travels with the git repo: a password set
+    on one machine works on every machine after a git pull.
+    Hashes from the old per-machine project file are migrated into users.json.
     """
     # Load shared user list from dataset folder (git-tracked)
     users_file = _users_path(root)
@@ -589,13 +671,17 @@ def _load_project_users(root: str) -> list | None:
             with open(users_file) as f:
                 shared = json.load(f)
             users = _migrate_users_format(shared)
-            # Merge in local password hashes
+            # Migrate password hashes that only exist in the local project file
             local_data = _load_project_file(root)
-            local_pw = {}
-            if local_data and "password_hashes" in local_data:
-                local_pw = local_data["password_hashes"]
+            local_pw = (local_data or {}).get("password_hashes", {})
+            migrated = False
             for u in users:
-                u["password_hash"] = local_pw.get(u["username"], "")
+                if not u.get("password_hash") and local_pw.get(u["username"]):
+                    u["password_hash"] = local_pw[u["username"]]
+                    migrated = True
+                u.setdefault("password_hash", "")
+            if migrated:
+                _save_project_users(root, users)
             return users
         except Exception:
             pass
@@ -638,25 +724,24 @@ def _load_project_users(root: str) -> list | None:
 def _save_project_users(root: str, users: list | dict):
     """Persist users for a project.
 
-    Roles are written to <dataset_root>/users.json (git-tracked, shared).
-    Password hashes are written to the local project file only (private).
+    Username, role and salted password hash are written to
+    <dataset_root>/users.json (git-tracked, shared across machines).
     """
     if isinstance(users, dict):
         users = _migrate_users_format(users)
 
-    # Write shared file: username + role only, no passwords
-    shared = [{"username": u["username"], "role": u.get("role", "annotator")}
-              for u in users]
+    shared = []
+    for u in users:
+        entry = {"username": u["username"], "role": u.get("role", "annotator")}
+        if u.get("password_hash"):
+            entry["password_hash"] = u["password_hash"]
+        shared.append(entry)
     try:
         with open(_users_path(root), "w") as f:
             json.dump(shared, f, indent=2)
+            f.write("\n")
     except Exception:
         pass
-
-    # Write password hashes to local project file
-    pw_map = {u["username"]: u.get("password_hash", "")
-              for u in users if u.get("password_hash")}
-    _save_project_file(root, {"dataset_root": root, "password_hashes": pw_map})
 
 
 class LoginDialog(QDialog):
@@ -743,11 +828,16 @@ class LoginDialog(QDialog):
             if self._dataset_root:
                 _save_project_users(self._dataset_root, self._users)
         else:
-            if _hash_pw(entered_pw) != record["password_hash"]:
+            if not _verify_pw(entered_pw, record["password_hash"]):
                 QMessageBox.warning(self, "Login failed", "Incorrect password.")
                 self._pw_edit.clear()
                 self._pw_edit.setFocus()
                 return
+            # Upgrade legacy unsalted SHA-256 hashes to salted PBKDF2
+            if not record["password_hash"].startswith("pbkdf2_sha256$"):
+                record["password_hash"] = _hash_pw(entered_pw)
+                if self._dataset_root:
+                    _save_project_users(self._dataset_root, self._users)
 
         self.logged_in_user = {"username": username, "role": role}
         self.accept()
@@ -1961,6 +2051,44 @@ class GitCommitPushWorker(QThread):
 # ---------------------------------------------------------------------------
 # Main window
 # ---------------------------------------------------------------------------
+class _FitWidthScrollArea(QScrollArea):
+    """Vertical-only scroll area that is always as wide as its content.
+
+    Tracks the content's width live (e.g. when the admin-only Review button
+    appears after login), so buttons are never cut off sideways.
+    """
+
+    def __init__(self, widget: QWidget, parent=None):
+        super().__init__(parent)
+        self.setWidget(widget)
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        widget.installEventFilter(self)
+        self._sync_min_width()
+
+    def _content_w(self, hint: QSize) -> int:
+        return hint.width() + self.style().pixelMetric(QStyle.PM_ScrollBarExtent)
+
+    def _sync_min_width(self):
+        w = self.widget()
+        if w is not None:
+            self.setMinimumWidth(self._content_w(w.minimumSizeHint()))
+
+    def sizeHint(self) -> QSize:
+        w = self.widget()
+        if w is None:
+            return super().sizeHint()
+        return QSize(self._content_w(w.sizeHint().expandedTo(w.minimumSizeHint())),
+                     super().sizeHint().height())
+
+    def eventFilter(self, obj, event):
+        if obj is self.widget() and event.type() == QEvent.LayoutRequest:
+            self._sync_min_width()
+        return super().eventFilter(obj, event)
+
+
 class LabelEditorWindow(QMainWindow):
 
     def __init__(self):
@@ -2004,7 +2132,7 @@ class LabelEditorWindow(QMainWindow):
         self._git_pull_worker: GitPullWorker | None = None
 
         self.setWindowTitle("3D Label Editor")
-        self.resize(1500, 900)
+        self._fit_to_screen(1500, 900)
         self._build_ui()
         self.statusBar().showMessage("Ready")
         # Defer until after the main window is shown so modal dialogs have a visible parent.
@@ -2029,16 +2157,65 @@ class LabelEditorWindow(QMainWindow):
     # ------------------------------------------------------------------
     # UI construction
     # ------------------------------------------------------------------
+    def _fit_to_screen(self, pref_w: int, pref_h: int):
+        """Size the window to pref_w x pref_h, shrunk to fit the available screen
+        (e.g. a laptop), and keep it fully on screen."""
+        screen = QApplication.primaryScreen()
+        if screen is None:
+            self.resize(pref_w, pref_h)
+            return
+        avail = screen.availableGeometry()
+        w = min(pref_w, int(avail.width() * 0.95))
+        h = min(pref_h, int(avail.height() * 0.92))
+        self.resize(w, h)
+        self.move(avail.x() + (avail.width() - w) // 2,
+                  avail.y() + (avail.height() - h) // 2)
+
+    def _sync_right_stack_policy(self, *_):
+        """Only the visible page counts for the stack's minimum size, so the
+        (taller) evaluation page doesn't force a scrollbar in labelling mode."""
+        for i in range(self._right_stack.count()):
+            page = self._right_stack.widget(i)
+            pol = (QSizePolicy.Preferred if i == self._right_stack.currentIndex()
+                   else QSizePolicy.Ignored)
+            page.setSizePolicy(pol, pol)
+        self._right_stack.updateGeometry()
+
+    @staticmethod
+    def _scrollable(widget: QWidget) -> QScrollArea:
+        """Wrap a side panel so it scrolls instead of being cut off on small screens."""
+        sa = QScrollArea()
+        sa.setWidget(widget)
+        sa.setWidgetResizable(True)
+        sa.setFrameShape(QFrame.NoFrame)
+        sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        sa.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        return sa
+
     def _build_ui(self):
         self._main_splitter = QSplitter(Qt.Horizontal)
-        self._main_splitter.addWidget(self._build_left_panel())
+        left_scroll = _FitWidthScrollArea(self._build_left_panel())
+        left_content_w = left_scroll.sizeHint().width()
+        self._main_splitter.addWidget(left_scroll)
         self._main_splitter.addWidget(self._build_center_panel())
         self._right_stack = QStackedWidget()
         self._right_stack.addWidget(self._build_right_panel())   # 0 = labelling
         self._right_stack.addWidget(self._build_eval_panel())    # 1 = evaluation
-        self._right_stack.setMinimumWidth(350)
-        self._main_splitter.addWidget(self._right_stack)
-        self._main_splitter.setSizes([220, 895, 350])
+        self._right_stack.setMinimumWidth(320)
+        self._right_stack.currentChanged.connect(self._sync_right_stack_policy)
+        self._sync_right_stack_policy()
+        right_scroll = self._scrollable(self._right_stack)
+        right_scroll.setMinimumWidth(340)
+        self._main_splitter.addWidget(right_scroll)
+        self._main_splitter.setChildrenCollapsible(False)
+        # Left = width of its content, right ~24%, centre gets the rest
+        total = self.width()
+        left_w  = left_content_w
+        right_w = max(340, int(total * 0.24))
+        self._main_splitter.setSizes([left_w, max(300, total - left_w - right_w), right_w])
+        self._main_splitter.setStretchFactor(0, 0)
+        self._main_splitter.setStretchFactor(1, 1)
+        self._main_splitter.setStretchFactor(2, 0)
         self.setCentralWidget(self._main_splitter)
 
     def _build_left_panel(self) -> QWidget:
@@ -2278,13 +2455,16 @@ class LabelEditorWindow(QMainWindow):
         bottom_layout.addWidget(QLabel("RGB image:"))
         self._image_label = QLabel("No image loaded")
         self._image_label.setAlignment(Qt.AlignCenter)
-        self._image_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        # Flexible height: up to 240 px, shrinks to 120 px on small screens
+        self._image_label.setMinimumHeight(120)
+        self._image_label.setMaximumHeight(240)
+        self._image_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
         self._image_label.setStyleSheet(
             "background-color: #252526; border: 1px solid #3c3c3c; color: #555;"
         )
         self._image_label.installEventFilter(self)
         self.object_list.viewport().installEventFilter(self)
-        bottom_layout.addWidget(self._image_label, stretch=1)
+        bottom_layout.addWidget(self._image_label)
 
         # Row 1: [Generate 3D BB] | [Edit Masks]  — equal width
         top_btn_row = QHBoxLayout()
@@ -2305,6 +2485,9 @@ class LabelEditorWindow(QMainWindow):
         bottom_layout.addWidget(save_btn)
 
         self._right_splitter.addWidget(self._bottom_panel)
+        self._right_splitter.setStretchFactor(0, 1)
+        self._right_splitter.setStretchFactor(1, 0)
+        self._right_splitter.setStretchFactor(2, 0)
 
         w_layout.addWidget(self._right_splitter)
         return w
@@ -2312,31 +2495,30 @@ class LabelEditorWindow(QMainWindow):
     def _build_eval_panel(self) -> QWidget:
         """Right panel shown in evaluation mode — mirrors the labelling panel structure."""
         w = QWidget()
-        lay = QVBoxLayout(w)
-        lay.setContentsMargins(8, 8, 8, 8)
-        lay.setSpacing(0)
+        w_layout = QVBoxLayout(w)
+        w_layout.setContentsMargins(8, 8, 8, 8)
+        w_layout.setSpacing(0)
 
-        # ── IoU threshold (compact row at top) ────────────────────────
-        iou_row = QHBoxLayout()
-        iou_row.setContentsMargins(0, 0, 0, 4)
-        iou_row.addWidget(QLabel("IoU threshold:"))
-        self._eval_iou_spin = QDoubleSpinBox()
-        self._eval_iou_spin.setRange(0.05, 0.95)
-        self._eval_iou_spin.setSingleStep(0.05)
-        self._eval_iou_spin.setDecimals(2)
-        self._eval_iou_spin.setValue(0.50)
-        self._eval_iou_spin.setFixedWidth(70)
-        self._eval_iou_spin.valueChanged.connect(self._eval_refresh_comparison)
-        iou_row.addWidget(self._eval_iou_spin)
-        iou_row.addStretch()
-        lay.addLayout(iou_row)
+        from PyQt5.QtCore import QTimer
 
-        # ── Panel 1: Objects (same header style as labelling) ─────────
-        self._eval_obj_panel = QWidget()
-        obj_lay = QVBoxLayout(self._eval_obj_panel)
-        obj_lay.setContentsMargins(0, 0, 0, 4)
-        obj_lay.setSpacing(4)
-        obj_lay.addWidget(QLabel("Objects:"))
+        splitter = QSplitter(Qt.Vertical)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(2)
+
+        _TABLE_SS = (
+            "QTableWidget { background:#252526; border:1px solid #3c3c3c; gridline-color:#3c3c3c; }"
+            "QHeaderView::section { background:#2a2a2a; color:#888; border:none; "
+            "border-bottom:1px solid #3c3c3c; padding:2px 4px; }"
+            "QTableWidget::item { color:#d4d4d4; }"
+        )
+
+        # ── Top pane: Objects + Metrics + Dimensions ───────────────────
+        top_pane = QWidget()
+        lay = QVBoxLayout(top_pane)
+        lay.setContentsMargins(0, 0, 0, 4)
+        lay.setSpacing(4)
+
+        lay.addWidget(QLabel("Objects:"))
 
         self._eval_obj_list = QTreeWidget()
         self._eval_obj_list.setHeaderLabels(["#", "Class", "Score"])
@@ -2355,63 +2537,9 @@ class LabelEditorWindow(QMainWindow):
             "border:none; border-bottom:1px solid #3c3c3c; padding:2px 4px; }"
         )
         self._eval_obj_list.currentItemChanged.connect(self._eval_refresh_comparison)
-        obj_lay.addWidget(self._eval_obj_list)
-        lay.addWidget(self._eval_obj_panel, stretch=1)
+        lay.addWidget(self._eval_obj_list, stretch=1)
 
-        # ── Panel 2: Dimensions comparison ────────────────────────────────
-        _lbl_dim = QLabel("Dimensions:")
-        _lbl_dim.setContentsMargins(0, 6, 0, 2)
-        lay.addWidget(_lbl_dim)
-
-        # Field order matches the labelling panel: position first, then size
-        self._eval_cmp_row_labels = ["X", "Y", "Z", "Length", "Width", "Height", "Yaw (°)", "IoU"]
-        _TABLE_SS = (
-            "QTableWidget { background:#252526; border:1px solid #3c3c3c; gridline-color:#3c3c3c; }"
-            "QHeaderView::section { background:#2a2a2a; color:#888; border:none; "
-            "border-bottom:1px solid #3c3c3c; padding:2px 4px; }"
-            "QTableWidget::item { color:#d4d4d4; }"
-        )
-        # 4 columns: Variable | GT | Method 1 | Method 2  (minimum; expands when more methods run)
-        self._eval_cmp_table = QTableWidget(len(self._eval_cmp_row_labels), 4)
-        self._eval_cmp_table.setHorizontalHeaderLabels(["Variable", "GT", "Method 1", "Method 2"])
-        self._eval_cmp_table.setVerticalHeader(self._eval_cmp_table.verticalHeader())
-        self._eval_cmp_table.verticalHeader().setVisible(False)
-        self._eval_cmp_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self._eval_cmp_table.setAlternatingRowColors(False)
-        self._eval_cmp_table.setStyleSheet(_TABLE_SS)
-        _cmp_hdr = self._eval_cmp_table.horizontalHeader()
-        _cmp_hdr.setSectionResizeMode(0, QHeaderView.Fixed)
-        _cmp_hdr.resizeSection(0, 72)
-        for c in range(1, 4):
-            _cmp_hdr.setSectionResizeMode(c, QHeaderView.Stretch)
-        self._eval_cmp_table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        # Fill Variable column (permanent, header-style)
-        for r, name in enumerate(self._eval_cmp_row_labels):
-            self._eval_cmp_table.setRowHeight(r, 24)
-            it = QTableWidgetItem(name)
-            it.setFlags(Qt.ItemIsEnabled)
-            it.setBackground(QColor("#2a2a2a"))
-            it.setForeground(QColor("#888888"))
-            it.setTextAlignment(Qt.AlignCenter)
-            self._eval_cmp_table.setItem(r, 0, it)
-        lay.addWidget(self._eval_cmp_table)
-        # Adjust to exact content height once fonts are ready
-        from PyQt5.QtCore import QTimer
-        QTimer.singleShot(0, self._adjust_dim_table_height)
-
-        # ── Panel 3: Metrics ──────────────────────────────────────────
-        _lbl_met = QLabel("Metrics:")
-        _lbl_met.setContentsMargins(0, 6, 0, 2)
-        lay.addWidget(_lbl_met)
-
-        self._eval_bottom_panel = QWidget()
-        bot_lay = QVBoxLayout(self._eval_bottom_panel)
-        bot_lay.setContentsMargins(0, 0, 0, 0)
-        bot_lay.setSpacing(0)
-
-        # Rows = metrics, columns = Variable | GT | Method 1 | Method 2
-        # (mirrors the Dimensions table structure above)
-        self._eval_metrics_row_labels = ["AP@0.5", "AP@0.25", "mAP/cls", "ATE(m)", "AOE(rad)", "FPS"]
+        self._eval_metrics_row_labels = ["AP@0.5", "AP@0.25", "mAP/cls", "ATE(m)", "AOE(°)", "FPS"]
         _METRIC_TIPS = [
             "Average Precision at IoU threshold 0.50",
             "Average Precision at IoU threshold 0.25",
@@ -2432,7 +2560,6 @@ class LabelEditorWindow(QMainWindow):
         _mhdr.resizeSection(0, 72)
         for c in range(1, 4):
             _mhdr.setSectionResizeMode(c, QHeaderView.Stretch)
-        # Fill Variable column + GT column
         for r, (name, tip) in enumerate(zip(self._eval_metrics_row_labels, _METRIC_TIPS)):
             self._eval_metrics_table.setRowHeight(r, 24)
             it = QTableWidgetItem(name)
@@ -2446,12 +2573,69 @@ class LabelEditorWindow(QMainWindow):
             gt_it.setFlags(Qt.ItemIsEnabled)
             gt_it.setTextAlignment(Qt.AlignCenter)
             self._eval_metrics_table.setItem(r, 1, gt_it)
+        lay.addWidget(QLabel("Dimensions:"))
+
+        self._eval_cmp_row_labels = ["X", "Y", "Z", "Length", "Width", "Height", "Yaw (°)", "IoU"]
+        self._eval_cmp_table = QTableWidget(len(self._eval_cmp_row_labels), 4)
+        self._eval_cmp_table.setHorizontalHeaderLabels(["Variable", "GT", "Method 1", "Method 2"])
+        self._eval_cmp_table.verticalHeader().setVisible(False)
+        self._eval_cmp_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self._eval_cmp_table.setAlternatingRowColors(False)
+        self._eval_cmp_table.setStyleSheet(_TABLE_SS)
+        _cmp_hdr = self._eval_cmp_table.horizontalHeader()
+        _cmp_hdr.setSectionResizeMode(0, QHeaderView.Fixed)
+        _cmp_hdr.resizeSection(0, 72)
+        for c in range(1, 4):
+            _cmp_hdr.setSectionResizeMode(c, QHeaderView.Stretch)
+        self._eval_cmp_table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        for r, name in enumerate(self._eval_cmp_row_labels):
+            self._eval_cmp_table.setRowHeight(r, 24)
+            it = QTableWidgetItem(name)
+            it.setFlags(Qt.ItemIsEnabled)
+            it.setBackground(QColor("#2a2a2a"))
+            it.setForeground(QColor("#888888"))
+            it.setTextAlignment(Qt.AlignCenter)
+            self._eval_cmp_table.setItem(r, 0, it)
+        lay.addWidget(self._eval_cmp_table)
+        QTimer.singleShot(0, self._adjust_dim_table_height)
+
         self._eval_metrics_table.setContextMenuPolicy(Qt.CustomContextMenu)
-        self._eval_metrics_table.customContextMenuRequested.connect(
-            self._eval_metrics_context_menu)
-        bot_lay.addWidget(self._eval_metrics_table)
+        self._eval_metrics_table.customContextMenuRequested.connect(self._eval_metrics_context_menu)
+        lay.addWidget(QLabel("Metrics:"))
+        lay.addWidget(self._eval_metrics_table)
         QTimer.singleShot(0, self._adjust_metrics_table_height)
 
+        splitter.addWidget(top_pane)
+
+        # ── Bottom pane: RGB image + run button (mirrors _bottom_panel) ──
+        bottom_pane = QWidget()
+        bot_lay = QVBoxLayout(bottom_pane)
+        bot_lay.setContentsMargins(0, 4, 0, 0)
+        bot_lay.setSpacing(4)
+
+        bot_lay.addWidget(QLabel("RGB image:"))
+        self._eval_seg_lbl = QLabel("No image loaded")
+        self._eval_seg_lbl.setAlignment(Qt.AlignCenter)
+        self._eval_seg_lbl.setMinimumHeight(120)
+        self._eval_seg_lbl.setMaximumHeight(240)
+        self._eval_seg_lbl.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
+        self._eval_seg_lbl.setStyleSheet(
+            "background-color: #252526; border: 1px solid #3c3c3c; color: #555;"
+        )
+        self._eval_seg_lbl.installEventFilter(self)
+        self._eval_seg_pix = None
+        bot_lay.addWidget(self._eval_seg_lbl)
+
+        splitter.addWidget(bottom_pane)
+        splitter.setSizes([999, 260])
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 0)
+        w_layout.addWidget(splitter)
+
+        # pull bot_lay reference for the buttons below
+        lay = bot_lay
+
+        # ── Progress, status, run button ─────────────────────────────
         self._eval_progress = QProgressBar()
         self._eval_progress.setRange(0, 0)
         self._eval_progress.setVisible(False)
@@ -2460,12 +2644,12 @@ class LabelEditorWindow(QMainWindow):
             "QProgressBar { border:none; background:#2a2a2a; }"
             "QProgressBar::chunk { background:#007acc; }"
         )
-        bot_lay.addWidget(self._eval_progress)
+        lay.addWidget(self._eval_progress)
 
         self._eval_status_lbl = QLabel("")
         self._eval_status_lbl.setStyleSheet("color:#888; font-size:11px;")
         self._eval_status_lbl.setWordWrap(True)
-        bot_lay.addWidget(self._eval_status_lbl)
+        lay.addWidget(self._eval_status_lbl)
 
         self._eval_run_btn = QPushButton("Load / Select Method…")
         self._eval_run_btn.setFixedHeight(38)
@@ -2478,9 +2662,8 @@ class LabelEditorWindow(QMainWindow):
         )
         self._eval_run_btn.setEnabled(False)
         self._eval_run_btn.clicked.connect(self._eval_on_run_method)
-        bot_lay.addWidget(self._eval_run_btn)
+        lay.addWidget(self._eval_run_btn)
 
-        lay.addWidget(self._eval_bottom_panel)
         return w
 
     # ------------------------------------------------------------------
@@ -2496,17 +2679,20 @@ class LabelEditorWindow(QMainWindow):
                 try:
                     with open(ann_path) as f:
                         doc = json.load(f)
+                    _obj_idx = 0  # tracks position in current_objects (which filters bbox_3d is not None)
                     for ann in doc.get("annotations", []):
                         b = ann.get("bbox_3d")
                         if not b:
                             continue
+                        cen  = b.get("center", {})
                         dims = b.get("dimensions", {})
-                        # Skip dummy/invalid annotations with zero dimensions
-                        if max(dims.get("length", 0), dims.get("width", 0), dims.get("height", 0)) == 0:
+                        cur_idx = _obj_idx
+                        _obj_idx += 1
+                        if max(dims.get("length",0), dims.get("width",0), dims.get("height",0)) == 0:
                             continue
-                        cen = b.get("center", {})
                         self._eval_gt_objects.append({
                             "annotation_id": ann.get("id"),
+                            "_current_obj_idx": cur_idx,
                             "category_id": ann.get("category_id", 0),
                             "bbox_3d": {
                                 "center":     {"x": cen.get("x",0), "y": cen.get("y",0), "z": cen.get("z",0)},
@@ -2517,6 +2703,7 @@ class LabelEditorWindow(QMainWindow):
                 except Exception:
                     pass
         self._eval_populate_obj_list()
+        self._eval_refresh_seg_image()
 
     def _eval_populate_obj_list(self):
         from PyQt5.QtGui import QColor
@@ -2524,22 +2711,70 @@ class LabelEditorWindow(QMainWindow):
         self._eval_obj_list.clear()
         for i, obj in enumerate(self._eval_gt_objects):
             cat_name = self._coco_cat_id_to_name.get(obj["category_id"], f"cat{obj['category_id']}")
-            it = QTreeWidgetItem([str(i), cat_name, "GT"])
+            it = QTreeWidgetItem([str(i), cat_name, ""])
             it.setForeground(1, QColor("#9cdcfe"))
             self._eval_obj_list.addTopLevelItem(it)
-            for mname, preds_by_frame in self._eval_method_results.items():
-                preds = preds_by_frame.get(self.current_frame_id, [])
-                matched = self._eval_best_pred(i, preds)
-                score_str = f"{matched['score']:.2f}" if matched else "—"
-                child = QTreeWidgetItem(["", f"  ↳ {mname[:18]}", score_str])
-                child.setForeground(1, QColor("#888"))
-                it.addChild(child)
-        self._eval_obj_list.expandAll()
-        # Auto-select first GT object
         if self._eval_obj_list.topLevelItemCount() > 0:
             self._eval_obj_list.setCurrentItem(self._eval_obj_list.topLevelItem(0))
         self._eval_obj_list.blockSignals(False)
         self._eval_refresh_comparison()
+
+    def _eval_refresh_seg_image(self):
+        self._eval_seg_pix = None
+        self._eval_seg_polygons = []  # list of (gt_obj_idx, pts_float32)
+        self._eval_seg_img_size = None
+        if not hasattr(self, '_eval_seg_lbl'):
+            return
+        if not self.current_frame_id or not getattr(self, 'rgb_dir', None):
+            self._eval_seg_lbl.setText("No image")
+            return
+        path = _find_rgb_image(self.rgb_dir, self.current_frame_id)
+        if path is None:
+            self._eval_seg_lbl.setText("No image")
+            return
+        try:
+            img = np.array(_PIL_Image.open(path).convert("RGB"))
+            h, w = img.shape[:2]
+            self._eval_seg_img_size = (w, h)
+            ann_path = os.path.join(self._annotations_dir or "", self.current_frame_id + ".json")
+            if os.path.exists(ann_path):
+                with open(ann_path) as f:
+                    doc = json.load(f)
+                overlay = img.copy()
+                # Build a lookup: annotation_id → gt_obj_idx
+                _ann_id_to_gt_idx = {
+                    gt.get("annotation_id"): i
+                    for i, gt in enumerate(self._eval_gt_objects)
+                    if gt.get("annotation_id") is not None
+                }
+                for ann in doc.get("annotations", []):
+                    cat_id = ann.get("category_id", 0)
+                    cat_name = self._coco_cat_id_to_name.get(cat_id, "")
+                    color = CLASS_COLORS.get(cat_name, DEFAULT_COLOR)
+                    r_c, g_c, b_c = int(color[0]*255), int(color[1]*255), int(color[2]*255)
+                    gt_idx = _ann_id_to_gt_idx.get(ann.get("id"))
+                    for seg in ann.get("segmentation", []):
+                        pts = np.array(seg, dtype=np.float32).reshape(-1, 2)
+                        cv2.fillPoly(overlay, [pts.astype(np.int32)], (r_c, g_c, b_c))
+                        if gt_idx is not None:
+                            self._eval_seg_polygons.append((gt_idx, pts))
+                img = cv2.addWeighted(img, 0.5, overlay, 0.5, 0)
+            qimg = QImage(img.tobytes(), w, h, w * 3, QImage.Format_RGB888)
+            self._eval_seg_pix = QPixmap.fromImage(qimg)
+            self._eval_seg_lbl.setText("")
+            self._eval_refresh_seg_pixmap()
+        except Exception:
+            self._eval_seg_lbl.setText("No image")
+
+    def _eval_refresh_seg_pixmap(self):
+        if not hasattr(self, '_eval_seg_pix') or self._eval_seg_pix is None:
+            return
+        lbl = self._eval_seg_lbl
+        sw, sh = lbl.width(), lbl.height()
+        if sw <= 0 or sh <= 0:
+            return
+        scaled = self._eval_seg_pix.scaled(sw, sh, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        lbl.setPixmap(scaled)
 
     def _adjust_dim_table_height(self):
         """Set the comparison table to exactly fit its rows — called once after fonts are ready."""
@@ -2554,18 +2789,14 @@ class LabelEditorWindow(QMainWindow):
     def _eval_best_pred(self, gt_idx: int, preds: list) -> dict | None:
         if gt_idx >= len(self._eval_gt_objects):
             return None
+        from eval_window import iou_3d
         gt = self._eval_gt_objects[gt_idx]
         gt_ann_id = gt.get("annotation_id")
-
-        # Prefer direct annotation_id match (GT-mask methods provide 1-to-1 correspondence)
         if gt_ann_id is not None:
             for p in preds:
                 if p.get("annotation_id") == gt_ann_id:
                     return p
-
-        # Fallback: IoU-based matching for methods that don't have annotation_id
-        from eval_window import iou_3d
-        thresh = self._eval_iou_spin.value()
+        thresh = 0.5
         best, best_iou = None, 0.0
         for p in preds:
             if p.get("category_id") != gt["category_id"]:
@@ -2634,7 +2865,7 @@ class LabelEditorWindow(QMainWindow):
         for r, v in enumerate(gt_vals):
             self._eval_cmp_table.setItem(r, 1, _cell(f"{v:.3f}" if v is not None else "—"))
 
-        iou_thresh = self._eval_iou_spin.value()
+        iou_thresh = 0.5
         for ci, mname in enumerate(methods_with_data):
             p = self._eval_best_pred(gt_idx,
                     self._eval_method_results[mname].get(self.current_frame_id, []))
@@ -2653,6 +2884,9 @@ class LabelEditorWindow(QMainWindow):
                     fg = "#4ec94e" if v >= iou_thresh else "#e05252"
                 self._eval_cmp_table.setItem(r, ci + 2, _cell(
                     f"{v:.3f}" if v is not None else "—", fg))
+
+        self._selected_obj_idx = gt.get("_current_obj_idx", gt_idx)
+        self._render_scene()
 
     def _adjust_metrics_table_height(self):
         if not hasattr(self, '_eval_metrics_table'):
@@ -2713,7 +2947,7 @@ class LabelEditorWindow(QMainWindow):
                 f"{np.mean(ap25_vals):.3f}" if ap25_vals else "—",
                 f"{np.mean(cat_aps):.3f}"   if cat_aps   else "—",
                 f"{ate_v:.3f}" if not math.isnan(ate_v) else "—",
-                f"{aoe_v:.3f}" if not math.isnan(aoe_v) else "—",
+                f"{math.degrees(aoe_v):.1f}°" if not math.isnan(aoe_v) else "—",
                 f"{fps_v:.1f}" if not math.isnan(fps_v) else "—",
             ]
             for r, v in enumerate(vals):
@@ -2936,6 +3170,13 @@ class LabelEditorWindow(QMainWindow):
                 os.path.splitext(f)[0] for f in self._all_frame_files
                 if self._frame_meta(os.path.splitext(f)[0]).get("verified_by")
             ]
+            self._filter_combo.setCurrentText("Verified")
+            # Jump to first verified frame if the current frame is not in the filtered list
+            if self.file_list.currentItem() is None:
+                first = self.file_list.topLevelItem(0)
+                if first:
+                    self.file_list.setCurrentItem(first)
+                    self._on_file_selected(first)
         else:
             frame_ids = [os.path.splitext(f)[0] for f in self._all_frame_files]
 
@@ -2994,6 +3235,7 @@ class LabelEditorWindow(QMainWindow):
             "confidence":         cfg_dlg.conf_threshold,
             "resolution":         hdf.get("resolution", 1),
             "max_height_percent": hdf.get("max_height_percent", 5.0),
+            "density_min_count":  cfg_dlg._col_density_slider.value(),
         }
 
         frames_payload = []
@@ -3050,8 +3292,7 @@ class LabelEditorWindow(QMainWindow):
                     if not b:
                         continue
                     dims = b.get("dimensions", {})
-                    # Skip dummy annotations with zero dimensions
-                    if max(dims.get("length", 0), dims.get("width", 0), dims.get("height", 0)) == 0:
+                    if max(dims.get("length",0), dims.get("width",0), dims.get("height",0)) == 0:
                         continue
                     gt_all[fid].append({
                         "annotation_id": ann.get("id"),
@@ -3066,7 +3307,7 @@ class LabelEditorWindow(QMainWindow):
                 pass
 
         all_cats = list({obj["category_id"] for gts in gt_all.values() for obj in gts})
-        metrics = compute_metrics(gt_all, predictions, all_cats, self._eval_iou_spin.value())
+        metrics = compute_metrics(gt_all, predictions, all_cats, 0.5)
         metrics["fps"] = fps
         metrics["timing"] = timing
         self._eval_method_metrics[method_name] = metrics
@@ -3344,7 +3585,7 @@ class LabelEditorWindow(QMainWindow):
         rz_deg  = b3d.get("rz", 0.0)
         bbox = ann.get("bbox", [0, 0, 0, 0])  # [x, y, w, h]
         name = self._coco_cat_id_to_name.get(ann.get("category_id", 0), "object")
-        return {
+        obj = {
             "name": name,
             "bbox_2d": [bbox[0], bbox[1], bbox[0] + bbox[2], bbox[1] + bbox[3]],
             "centroid":   {"x": cen.get("x", 0.0), "y": cen.get("y", 0.0), "z": cen.get("z", 0.0)},
@@ -3353,6 +3594,9 @@ class LabelEditorWindow(QMainWindow):
                            "length": dims.get("length", 0.0)},
             "rotations":  {"x": rx_deg, "y": _math.degrees(yaw_rad), "z": rz_deg},
         }
+        if ann.get("id") is not None:
+            obj["_coco_id"] = ann["id"]
+        return obj
 
     def _internal_obj_to_coco(self, obj: dict, ann_id: int,
                                segmentation: list | None = None) -> dict:
@@ -3610,6 +3854,15 @@ class LabelEditorWindow(QMainWindow):
                 if doc.get("review") and not meta.get("review"):
                     meta["review"] = doc["review"]
 
+                # verified: read from JSON (source of truth across machines)
+                if doc.get("verified_by") and not meta.get("verified_by"):
+                    meta["verified_by"] = doc["verified_by"]
+                    meta["verified_at"] = doc.get("verified_at", "")
+                    self._update_frame_meta(frame_id, {
+                        "verified_by": meta["verified_by"],
+                        "verified_at": meta["verified_at"],
+                    })
+
         return meta
 
     def _apply_file_filter(self):
@@ -3813,7 +4066,7 @@ class LabelEditorWindow(QMainWindow):
         self.object_list.blockSignals(True)
         self.object_list.clear()
         for i, obj in enumerate(self.current_objects):
-            item = QListWidgetItem(f"[{i}]  {obj['name']}")
+            item = QListWidgetItem(f"{i}  {obj['name']}")
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Unchecked)
             self.object_list.addItem(item)
@@ -4024,20 +4277,96 @@ class LabelEditorWindow(QMainWindow):
                 lw, op, draw_color = 2, 0.3, color
             self.plotter.add_mesh(mesh, color=draw_color, line_width=lw, opacity=op)
 
-        # Eval mode: draw method predictions as dashed wireframe boxes
+        # Eval mode: draw method predictions as dashed wireframe boxes with class colours
         if getattr(self, '_eval_mode', False):
-            for mi, (mname, preds_by_frame) in enumerate(
-                    getattr(self, '_eval_method_results', {}).items()):
+            _up = _scene_up_vec(getattr(self, '_dataset_axes', {}))
+            _cat_map = getattr(self, '_coco_cat_id_to_name', {})
+            _sel_item = self._eval_obj_list.currentItem()
+            _sel_idx  = (self._eval_obj_list.indexOfTopLevelItem(_sel_item)
+                         if _sel_item else -1)
+            _sel_ann  = (self._eval_gt_objects[_sel_idx].get("annotation_id")
+                         if 0 <= _sel_idx < len(self._eval_gt_objects) else None)
+            for mname, preds_by_frame in getattr(self, '_eval_method_results', {}).items():
                 frame_preds = preds_by_frame.get(self.current_frame_id, [])
-                color = _METHOD_COLORS[mi % len(_METHOD_COLORS)]
                 for pred in frame_preds:
                     try:
-                        mesh = _pred_bbox_to_pv_mesh(pred)
-                        actor = self.plotter.add_mesh(
-                            mesh, color=color, line_width=2, opacity=0.9)
-                        prop = actor.GetProperty()
-                        prop.SetLineStipplePattern(0xF0F0)
-                        prop.SetLineStippleRepeatFactor(1)
+                        cat_id   = pred.get("category_id", 0)
+                        cat_name = _cat_map.get(cat_id, f"cat{cat_id}")
+                        cls_key  = cat_name.replace(" ", "_")
+                        base_col = CLASS_COLORS.get(cls_key, DEFAULT_COLOR)
+                        pred_col = _lighter_shade(base_col)
+                        ann_id   = pred.get("annotation_id")
+                        selected = (ann_id is not None and ann_id == _sel_ann)
+
+                        dash_mesh = _make_dashed_lines(_pred_bbox_to_pv_mesh(pred))
+                        self.plotter.add_mesh(dash_mesh, color=pred_col,
+                                              line_width=4 if selected else 2,
+                                              opacity=1.0 if selected else 0.3)
+
+                        if selected:
+                            b     = pred["bbox_3d"]
+                            ctr   = np.array([b["center"]["x"], b["center"]["y"], b["center"]["z"]])
+                            L     = b["dimensions"]["length"]
+                            W     = b["dimensions"]["width"]
+                            H     = b["dimensions"]["height"]
+                            yaw_d = math.degrees(b.get("yaw", 0.0))
+                            R     = _rotation_matrix(0, yaw_d, 0)
+                            # Pick the top corner closest to the camera (= front-top)
+                            _cam_pos = np.array(self.plotter.camera_position[0])
+                            top_corners = [
+                                R @ np.array([sx * L / 2, 0.0, sz * W / 2]) + ctr + _up * (H / 2)
+                                for sx in (1, -1) for sz in (1, -1)
+                            ]
+                            corner = min(top_corners, key=lambda p: float(np.linalg.norm(p - _cam_pos)))
+
+                            # 45° diagonal offset: equal up + camera-right components
+                            _cam_up_v  = np.array(self.plotter.camera_position[2])
+                            _view_d    = np.array(self.plotter.camera_position[1]) - _cam_pos
+                            _vn        = np.linalg.norm(_view_d)
+                            _view_d    = _view_d / _vn if _vn > 0.01 else _view_d
+                            _right     = np.cross(_view_d, _cam_up_v)
+                            _rn        = np.linalg.norm(_right)
+                            _right     = _right / _rn if _rn > 0.01 else np.array([1.0, 0.0, 0.0])
+                            _off       = 0.14
+                            lbl_pos    = corner + _up * _off + _right * _off
+
+                            # Dashed stem from corner to label — same style as bbox
+                            stem = pv.PolyData()
+                            stem.points = np.array([corner, lbl_pos], dtype=np.float32)
+                            stem.lines  = np.array([2, 0, 1])
+                            self.plotter.add_mesh(
+                                _make_dashed_lines(stem, dash_m=0.025, gap_m=0.025),
+                                color=pred_col, line_width=2, opacity=0.95)
+
+                            # Arrowhead cone tip at lbl_pos (pointing toward label)
+                            a_dir = lbl_pos - corner
+                            a_len = float(np.linalg.norm(a_dir))
+                            if a_len > 0.01:
+                                a_norm   = a_dir / a_len
+                                head_len = min(0.045, a_len * 0.3)
+                                self.plotter.add_mesh(
+                                    pv.Cone(center=lbl_pos - a_norm * head_len / 2,
+                                            direction=a_norm,
+                                            height=head_len, radius=0.013),
+                                    color=pred_col, opacity=0.9)
+
+                            iou_str = ""
+                            try:
+                                from eval_window import iou_3d as _iou_3d
+                                gt_b3d = self._eval_gt_objects[_sel_idx].get("bbox_3d")
+                                if gt_b3d is not None:
+                                    iou_val = _iou_3d(pred["bbox_3d"], gt_b3d)
+                                    iou_str = f"\nIoU ({mname}) = {iou_val:.2f}"
+                            except Exception:
+                                pass
+                            lbl_txt = f"{_sel_idx}  {cat_name}{iou_str}"
+                            self.plotter.add_point_labels(
+                                [lbl_pos], [lbl_txt],
+                                font_size=16, text_color=pred_col,
+                                point_color=pred_col, point_size=1,
+                                bold=False, shadow=True, always_visible=True,
+                                render_points_as_spheres=False,
+                            )
                     except Exception:
                         pass
 
@@ -4206,7 +4535,7 @@ class LabelEditorWindow(QMainWindow):
                     del self.current_objects[idx]
                     self.object_list.takeItem(idx)
                 for i in range(self.object_list.count()):
-                    self.object_list.item(i).setText(f"[{i}]  {self.current_objects[i]['name']}")
+                    self.object_list.item(i).setText(f"{i}  {self.current_objects[i]['name']}")
                 self.object_list.blockSignals(False)
                 self._dirty = True
                 new_row = min(checked_indices[0], self.object_list.count() - 1)
@@ -4243,7 +4572,7 @@ class LabelEditorWindow(QMainWindow):
                 self.object_list.blockSignals(True)
                 self.object_list.takeItem(row)
                 for i in range(self.object_list.count()):
-                    self.object_list.item(i).setText(f"[{i}]  {self.current_objects[i]['name']}")
+                    self.object_list.item(i).setText(f"{i}  {self.current_objects[i]['name']}")
                 self.object_list.blockSignals(False)
                 # Reset stale widget/index BEFORE setCurrentRow so _sync_active is a no-op
                 self._active_widget = None
@@ -4906,7 +5235,7 @@ class LabelEditorWindow(QMainWindow):
             return
         current_name = self._current_user["username"]
         admin_rec = next((u for u in users if u.get("username") == current_name), None)
-        if admin_rec is None or _hash_pw(pw) != admin_rec.get("password_hash", ""):
+        if admin_rec is None or not _verify_pw(pw, admin_rec.get("password_hash", "")):
             QMessageBox.warning(self, "Wrong password", "Incorrect password.")
             return
 
@@ -4931,6 +5260,8 @@ class LabelEditorWindow(QMainWindow):
         }
         for fid in frame_ids:
             self._update_frame_meta(fid, updates)
+            # Also store in the annotation JSON so verification travels with git
+            self._patch_frame_json(fid, updates)
             # Clear open review items on verification
             meta = self._frame_meta(fid)
             if meta.get("review", {}).get("items"):
@@ -4992,6 +5323,13 @@ class LabelEditorWindow(QMainWindow):
                 "QPushButton:hover { background:#1177bb; }"
                 "QPushButton:pressed { background:#0a4f7e; }"
             )
+            # Auto-filter to Verified frames and jump to the first one
+            self._filter_combo.setCurrentText("Verified")
+            if self.file_list.currentItem() is None:
+                first = self.file_list.topLevelItem(0)
+                if first:
+                    self.file_list.setCurrentItem(first)
+                    self._on_file_selected(first)
         right_w = sizes[2] if len(sizes) > 2 else 350
         total = sum(sizes)
         self._main_splitter.setSizes([sizes[0], total - sizes[0] - right_w, right_w])
@@ -5560,6 +5898,28 @@ class LabelEditorWindow(QMainWindow):
                 self.file_list.viewport().setCursor(Qt.PointingHandCursor)
             else:
                 self.file_list.viewport().unsetCursor()
+        _seg = getattr(self, '_eval_seg_lbl', None)
+        if _seg is not None and obj is _seg and event.type() == QEvent.Resize:
+            self._eval_refresh_seg_pixmap()
+        if _seg is not None and obj is _seg and event.type() == QEvent.MouseButtonPress:
+            if event.button() == Qt.LeftButton:
+                pols = getattr(self, '_eval_seg_polygons', [])
+                img_sz = getattr(self, '_eval_seg_img_size', None)
+                if pols and img_sz and self._eval_seg_pix is not None:
+                    iw, ih = img_sz
+                    lw, lh = _seg.width(), _seg.height()
+                    scale = min(lw / iw, lh / ih)
+                    pw, ph = int(iw * scale), int(ih * scale)
+                    ox, oy = (lw - pw) // 2, (lh - ph) // 2
+                    mx, my = event.x(), event.y()
+                    ix, iy = (mx - ox) / scale, (my - oy) / scale
+                    if 0 <= ix < iw and 0 <= iy < ih:
+                        for gt_idx, pts in pols:
+                            if cv2.pointPolygonTest(pts, (float(ix), float(iy)), False) >= 0:
+                                if gt_idx < self._eval_obj_list.topLevelItemCount():
+                                    self._eval_obj_list.setCurrentItem(
+                                        self._eval_obj_list.topLevelItem(gt_idx))
+                                break
         _img = getattr(self, '_image_label', None)
         if _img is not None and obj is _img and event.type() == QEvent.Resize:
             self._refresh_image_pixmap()
@@ -5838,6 +6198,12 @@ class LabelEditorWindow(QMainWindow):
         self.statusBar().showMessage(message, 8000)
         if is_error:
             QMessageBox.warning(self, "Git sync", message)
+        elif "pulled" in message:
+            # New commits were fetched — refresh the frame list and reload the current frame
+            self._refresh_list(keep_row=self.frame_list.currentRow())
+            if self._current_frame_id:
+                self._coco_frame_cache.pop(self._current_frame_id, None)
+                self._load_frame(self._current_frame_id)
 
     def _git_has_annotation_changes(self) -> bool:
         """Return True if there are staged/unstaged changes under LOCO_3D/."""
@@ -5889,12 +6255,21 @@ class LabelEditorWindow(QMainWindow):
     def showEvent(self, event):
         super().showEvent(event)
         h = self._right_splitter.height()
-        # Fixed targets: list ~15%, fields enough for all 10 form rows (~340px),
-        # image gets the rest.  Clamp so each panel keeps a sensible minimum.
-        list_h   = max(120, h * 22 // 100)
-        fields_h = max(300, h * 35 // 100)
-        image_h  = max(100, h - list_h - fields_h)
-        self._right_splitter.setSizes([list_h, fields_h, image_h])
+        # Preferred: image at 240 px (bottom ~320), fields 290 px, list gets the rest.
+        # On short screens shrink bottom and fields towards their minimums first.
+        bot_min  = self._bottom_panel.minimumSizeHint().height()
+        bot_h    = max(320, bot_min)
+        fields_h = 290
+        list_min = 120
+        overflow = list_min + fields_h + bot_h - h
+        if overflow > 0:
+            take = min(overflow, bot_h - bot_min)
+            bot_h -= take
+            overflow -= take
+        if overflow > 0:
+            fields_h = max(120, fields_h - overflow)
+        list_h = max(list_min, h - fields_h - bot_h)
+        self._right_splitter.setSizes([list_h, fields_h, bot_h])
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

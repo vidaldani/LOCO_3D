@@ -170,7 +170,7 @@ class AutoBBoxValidationDialog(QDialog):
         self._filtered_depth = None
         self._mask_crop      = None
         self._x1 = self._y1 = 0
-        self._hdf_params     = {"resolution": 1, "max_height_percent": 5, "ignore_background": False}
+        self._hdf_params     = {"resolution": 10 / 1000.0, "max_height_percent": 5, "ignore_background": False}
         self._depth_crop_cache   = None
         self._depth_masked_cache = None
         self._masks_pix_cache    = None
@@ -698,7 +698,7 @@ class AutoBBoxValidationDialog(QDialog):
         param_panel.addWidget(QLabel("Resolution (bins/m):"))
         self._res_combo = QComboBox()
         self._res_combo.addItems(["1", "10", "100"])
-        self._res_combo.setCurrentIndex(0)
+        self._res_combo.setCurrentIndex(1)
         param_panel.addWidget(self._res_combo)
 
         param_panel.addWidget(QLabel("Min height %:"))
@@ -930,6 +930,7 @@ class AutoBBoxValidationDialog(QDialog):
                         self._fx, self._fy, self._cx, self._cy,
                         class_dims=_CLASS_DIMS.get(class_name),
                         class_dims_range=_CLASS_DIMS_RANGE.get(class_name),
+                        density_min_count=self._col_density_slider.value(),
                     )
                 except Exception as exc:
                     no_3d_bb = True
@@ -1162,7 +1163,8 @@ class AutoBBoxValidationDialog(QDialog):
                 ax.plot([mean_xz[0] - scale*u[0], mean_xz[0] + scale*u[0]],
                         [mean_xz[1] - scale*u[1], mean_xz[1] + scale*u[1]],
                         "r--", linewidth=1)
-                ax.set_title(f"2D density≥{value}  →  yaw={yaw_d:.1f}°  removed {pct_removed:.0f}%",
+                # Preliminary title shows raw hull-edge direction (visualisation only)
+                ax.set_title(f"2D density≥{value}  →  hull edge={yaw_d:.1f}°  removed {pct_removed:.0f}%",
                              color="#d4d4d4")
 
             # Re-run full pose with this density so Accept uses the slider value.
@@ -1180,6 +1182,11 @@ class AutoBBoxValidationDialog(QDialog):
                 self._estimated_center     = center
                 self._estimated_dimensions = dimensions
                 self._estimated_yaw        = yaw_deg
+                # Update title to show the actual final yaw (long-axis after face classification)
+                if result is not None:
+                    ax.set_title(
+                        f"2D density≥{value}  →  final yaw={yaw_deg:.1f}°  removed {pct_removed:.0f}%",
+                        color="#d4d4d4")
                 self._pose_label.setText(
                     f"Center: ({center[0]:.3f}, {center[1]:.3f}, {center[2]:.3f}) m   "
                     f"Dims (L×W×H): {dimensions[0]:.3f}×{dimensions[2]:.3f}×{dimensions[1]:.3f} m   "
@@ -1246,6 +1253,7 @@ class AutoBBoxValidationDialog(QDialog):
                 class_dims=_CLASS_DIMS.get(self._class_name),
                 class_dims_range=_CLASS_DIMS_RANGE.get(self._class_name),
                 flip_long_short=getattr(self, "_yaw_flipped", False),
+                density_min_count=self._col_density_slider.value(),
             )
         except Exception as e:
             # Try to get a rough centroid from whatever sparse depth pixels exist

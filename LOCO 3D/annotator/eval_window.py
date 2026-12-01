@@ -64,9 +64,12 @@ def _clip_polygon_by_half_plane(poly: np.ndarray, p1: np.ndarray,
         if d_cur >= 0:
             result.append(cur)
         if (d_cur >= 0) != (d_nxt >= 0):
-            denom = (p2[0]-p1[0])*(nxt[1]-cur[1]) - (p2[1]-p1[1])*(nxt[0]-cur[0])
+            # t = [(p1-cur) × (p2-p1)] / [(nxt-cur) × (p2-p1)]
+            dpx, dpy = p2[0] - p1[0], p2[1] - p1[1]
+            dcx, dcy = nxt[0] - cur[0], nxt[1] - cur[1]
+            denom = dcx * dpy - dcy * dpx
             if abs(denom) > 1e-12:
-                t = ((p1[0]-cur[0])*(nxt[1]-cur[1])-(p1[1]-cur[1])*(nxt[0]-cur[0])) / denom
+                t = ((p1[0] - cur[0]) * dpy - (p1[1] - cur[1]) * dpx) / denom
                 result.append(cur + t * (nxt - cur))
     return np.array(result) if result else np.empty((0, 2))
 
@@ -200,14 +203,12 @@ def compute_metrics(gt_by_frame: dict, pred_by_frame: dict,
     # fall back to IoU-based matching for methods without annotation_id.
     ate_vals, aoe_vals = [], []
 
-    # Check if predictions include annotation_id (GT-mask based method)
     any_ann_id = any(
         p.get("annotation_id") is not None
         for preds in pred_by_frame.values() for p in preds
     )
 
     if any_ann_id:
-        # Direct 1-to-1 matching by annotation_id — no IoU threshold needed
         for fid, gts in gt_by_frame.items():
             preds = pred_by_frame.get(fid, [])
             gt_by_ann_id = {gt.get("annotation_id"): gt for gt in gts
@@ -227,7 +228,6 @@ def compute_metrics(gt_by_frame: dict, pred_by_frame: dict,
                 diff = abs(py - gy) % math.pi
                 aoe_vals.append(min(diff, math.pi - diff))
     else:
-        # IoU-based matching fallback
         for fid, gts in gt_by_frame.items():
             preds = pred_by_frame.get(fid, [])
             matched_gt = set()
@@ -682,7 +682,11 @@ class EvalWindow(QMainWindow):
                     bbox3d = ann.get("bbox_3d", {})
                     cen  = bbox3d.get("center", {})
                     dims = bbox3d.get("dimensions", {})
+                    # Skip dummy/zero-dim annotations
+                    if max(dims.get("length",0), dims.get("width",0), dims.get("height",0)) == 0:
+                        continue
                     self._gt_objects.append({
+                        "annotation_id": ann.get("id"),
                         "category_id": ann.get("category_id", 0),
                         "bbox_3d": {
                             "center":     {"x": cen.get("x",0), "y": cen.get("y",0), "z": cen.get("z",0)},
@@ -719,10 +723,20 @@ class EvalWindow(QMainWindow):
         self._refresh_comparison_table()
 
     def _best_pred_for_gt(self, gt_idx: int, preds: list) -> dict | None:
-        """Return the highest-scoring prediction that best matches this GT object."""
+        """Return the prediction that best matches this GT object.
+
+        Prefers annotation_id direct matching (GT-mask methods); falls back to
+        IoU-based matching for methods that don't carry annotation_id.
+        """
         if gt_idx >= len(self._gt_objects):
             return None
         gt = self._gt_objects[gt_idx]
+        gt_ann_id = gt.get("annotation_id")
+        if gt_ann_id is not None:
+            for p in preds:
+                if p.get("annotation_id") == gt_ann_id:
+                    return p
+        # IoU fallback
         thresh = self._iou_spin.value()
         best, best_iou = None, 0.0
         for p in preds:
@@ -971,7 +985,7 @@ class EvalWindow(QMainWindow):
         self._run_worker.error.connect(self._on_method_error)
         self._run_worker.start()
 
-    def _on_method_done(self, method_name: str, predictions: dict, elapsed: float):
+    def _on_method_done(self, method_name: str, predictions: dict, elapsed: float, timing: dict = None):
         self._progress_bar.setVisible(False)
         fps = len(predictions) / elapsed if elapsed > 0 else 0.0
         self._method_results[method_name] = predictions
@@ -991,7 +1005,11 @@ class EvalWindow(QMainWindow):
                     bbox3d = ann.get("bbox_3d", {})
                     cen  = bbox3d.get("center", {})
                     dims = bbox3d.get("dimensions", {})
+                    # Skip dummy/zero-dim annotations
+                    if max(dims.get("length",0), dims.get("width",0), dims.get("height",0)) == 0:
+                        continue
                     gt_all[fid].append({
+                        "annotation_id": ann.get("id"),
                         "category_id": ann.get("category_id", 0),
                         "bbox_3d": {
                             "center":     cen,

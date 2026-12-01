@@ -78,16 +78,16 @@ _CAT_ID_TO_NAME: dict[int, str] = {
     5: "small_load_carrier",
 }
 
-# Known class dimensions (L, W, H) in metres — mirrors auto_bbox_dialog._CLASS_DIMS
+# Known class dimensions (L, W, H) in metres — fixed-size classes only
 _CLASS_DIMS: dict[str, tuple[float, float, float]] = {
-    "pallet":             (1.200, 0.800, 0.144),
     "small_load_carrier": (0.400, 0.300, 0.147),
-    "stillage":           (1.200, 0.800, 0.970),
     "forklift":           (2.800, 1.300, 2.150),
 }
 
-# Classes whose footprint is bounded but not fixed — mirrors auto_bbox_dialog._CLASS_DIMS_RANGE
+# Classes whose footprint is bounded but not fixed — ((L_min,L_max),(W_min,W_max),H_or_(Hmin,Hmax))
 _CLASS_DIMS_RANGE: dict[str, tuple] = {
+    "pallet":             ((1.000, 1.200), (0.700, 0.800), 0.144),
+    "stillage":           ((1.050, 1.200), (0.680, 0.800), (0.400, 0.970)),
     "small_load_carrier": ((0.400, 0.600), (0.300, 0.400), (0.147, 0.280)),
     "pallet_truck":       ((1.375, 2.200), (0.550, 1.000), (1.000, 1.200)),
 }
@@ -97,8 +97,9 @@ _MODEL_PATH = os.path.join(_ANNOTATOR_DIR, "models", "best.pt")
 
 def _run_frame(frame_info: dict, model,
                confidence: float = 0.5,
-               hdf_resolution: float = 1 / 1000.0,
+               hdf_resolution: float = 1.0,
                max_height_percent: float = 5.0,
+               density_min_count: int = 15,
                timing: dict = None) -> list[dict]:
     """Run the pipeline on one frame and return a list of predictions.
 
@@ -106,10 +107,9 @@ def _run_frame(frame_info: dict, model,
     If *timing* dict is supplied, accumulated seconds are added to keys
     'yolo_s', 'hdf_s', and 'pose_s'.
 
-    hdf_resolution: bins-per-mm for the histogram depth filter.  The interactive
-    dialog uses slider_value_bins_per_m / 1000.0 (default 1/1000 = 0.001), which
-    gives a coarse histogram appropriate for depth in mm.  Passing 1.0 would
-    create one bin per mm and cause almost all depth pixels to be discarded.
+    hdf_resolution: bins-per-mm for the histogram depth filter (default 1.0 = 1 bin/mm).
+    AutoBBoxValidationDialog stores this as slider_bins_per_m / 1000.0, so the
+    value passed here is already in the right unit — do NOT divide again.
     """
     dataset_root = frame_info["dataset_root"]
     frame_id     = frame_info["frame_id"]
@@ -220,6 +220,7 @@ def _run_frame(frame_info: dict, model,
                 filtered_depth, mask_hdf, x1, y1, fx, fy, cx_cam, cy_cam,
                 class_dims=_CLASS_DIMS.get(cls_name),
                 class_dims_range=_CLASS_DIMS_RANGE.get(cls_name),
+                density_min_count=density_min_count,
             )
         except Exception as e:
             print(f"WARN: estimate_3d_pose failed on {frame_id} ann {ann_id}: {e}", file=sys.stderr)
@@ -232,13 +233,6 @@ def _run_frame(frame_info: dict, model,
             continue
 
         _distance, center, dims, yaw_deg, _bbox = result
-
-        # estimate_3d_pose returns center=[0,0,0] with dims=[0,h,0] when the
-        # oriented bbox (yaw estimation) fails — not enough depth points.
-        # Discard these; they are false positives that drag AP/ATE down.
-        if center[2] == 0.0 and dims[0] == 0.0:
-            print(f"WARN: yaw estimation failed for {frame_id} ann {ann_id} — skipped", file=sys.stderr)
-            continue
 
         obj = make_label_object(cls_name, center, dims, yaw_deg)
         preds.append({
@@ -279,9 +273,10 @@ def main():
 
     params = payload.get("params", {})
     confidence         = float(params.get("confidence", 0.5))
-    # resolution param is slider bins-per-metre; HDF expects bins-per-mm → divide by 1000
-    hdf_resolution     = float(params.get("resolution", 1)) / 1000.0
+    # AutoBBoxValidationDialog stores resolution already in bins-per-mm (slider_bins_per_m / 1000)
+    hdf_resolution     = float(params.get("resolution", 1.0))
     max_height_percent = float(params.get("max_height_percent", 5.0))
+    density_min_count  = int(params.get("density_min_count", 15))
 
     t_start = time.time()   # start AFTER warmup
     timing: dict = {}
@@ -293,6 +288,7 @@ def main():
                                confidence=confidence,
                                hdf_resolution=hdf_resolution,
                                max_height_percent=max_height_percent,
+                               density_min_count=density_min_count,
                                timing=timing)
         except Exception as e:
             print(f"WARN: frame {frame_id} failed: {e}", file=sys.stderr)

@@ -103,7 +103,9 @@ def _filter_xz_by_density(points_xz, cell_size=0.03, min_count=15):
     min_count=15 was validated on Kinect V2 at 1–4 m using the interactive
     slider in the validation dialog (3 cm grid, best result at ≥15 pts/cell).
 
-    Falls back to the original set if fewer than 50 points would remain.
+    Falls back to the original set only if fewer than 10 points would remain
+    (absolute minimum for a reliable rectangular hull). Dense points, even
+    when few, are always cleaner than the full noisy set.
     """
     if len(points_xz) < min_count:
         return points_xz
@@ -113,7 +115,7 @@ def _filter_xz_by_density(points_xz, cell_size=0.03, min_count=15):
                                return_counts=True)
     keep     = counts[inv] >= min_count
     filtered = points_xz[keep]
-    return filtered if len(filtered) >= 50 else points_xz
+    return filtered if len(filtered) >= 15 else points_xz
 
 
 def estimate_yaw_and_aligned_bbox_from_top4_front_hull_segments(
@@ -336,7 +338,8 @@ def estimate_3d_pose(depth_crop, mask_crop, x1, y1, fx, fy, cx, cy,
         # Using 110 % of short_class was too close to the short side, causing
         # misclassification when depth noise inflated the measured short face.
         if _range_sides is not None:
-            threshold_short = _range_sides[5]   # W_max
+            # Midpoint of (L_min, W_max) — robust to depth noise near the boundary
+            threshold_short = (_range_sides[2] + _range_sides[5]) / 2.0  # (L_min + W_max) / 2
         else:
             threshold_short = (long_class + short_class) / 2.0
         if flip_long_short:
@@ -427,7 +430,7 @@ def estimate_3d_pose(depth_crop, mask_crop, x1, y1, fx, fy, cx, cy,
         if isinstance(H_spec, (tuple, list)):
             height = float(np.clip(measured_h, H_spec[0], H_spec[1]))
         else:
-            height = H_spec if measured_h > H_spec else measured_h
+            height = float(H_spec)   # always enforce fixed class height
         center_y = max_y - height / 2
     else:
         height   = max_y - min_y
