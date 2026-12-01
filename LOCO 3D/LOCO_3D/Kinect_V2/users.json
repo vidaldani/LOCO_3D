@@ -1,7 +1,8 @@
 [
   {
     "username": "dan.vidal",
-    "role": "admin"
+    "role": "admin",
+    "password_hash": "pbkdf2_sha256$200000$5b91c00b808ee6987ce1a74605e5a9f8$3b9457879c180e619fcf2835332bc0f1adc26430434e0ce89ffae98a2fd99d85"
   },
   {
     "username": "hasen.smida",
