@@ -1931,13 +1931,51 @@ class _GitRun:
         )
 
 
+# Extensions of annotation data files the app writes (frame JSONs, seg labels,
+# users.json). Only these are ever staged by the app.
+_ANNOTATION_EXTS = (".json", ".txt")
+
+
+def _annotation_changes(git: "_GitRun", pathspecs: list) -> list:
+    """Changed annotation files (repo-relative) under the given pathspecs only.
+
+    Never scans the whole repository: git status is limited to the annotation
+    folder and users.json. Modified/deleted tracked files are always included;
+    new untracked files only if they have an annotation extension.
+    """
+    if not pathspecs:
+        return []
+    r = git("status", "--porcelain", "-z", "--untracked-files=all", "--", *pathspecs)
+    if r.returncode != 0:
+        return []
+    files = []
+    entries = r.stdout.split("\0")
+    i = 0
+    while i < len(entries):
+        e = entries[i]
+        i += 1
+        if len(e) < 4:
+            continue
+        code, path = e[:2], e[3:]
+        if code[0] in "RC":          # rename/copy: next entry is the old path
+            i += 1
+        if code == "??" and not path.lower().endswith(_ANNOTATION_EXTS):
+            continue
+        files.append(path)
+    return files
+
+
 class GitPullWorker(QThread):
     """Fetch and fast-forward pull on startup. Runs in a background thread."""
-    done = pyqtSignal(str, bool)   # (message, is_error)
+    done = pyqtSignal(str, bool)          # (message, is_error)
+    code_updated = pyqtSignal(list)       # commit subjects that changed the annotator code
 
     def __init__(self, root: str, parent=None):
         super().__init__(parent)
         self._git = _GitRun(root)
+        # Annotator source folder, relative to the repo root (for update detection)
+        app_dir = os.path.dirname(os.path.abspath(__file__))
+        self._app_rel = os.path.relpath(os.path.realpath(app_dir), os.path.realpath(root))
 
     def run(self):
         try:
@@ -1956,19 +1994,26 @@ class GitPullWorker(QThread):
                 self.done.emit("Git: already up to date.", False)
                 return
 
-            # Check for local uncommitted changes that would block a pull
-            local_dirty = bool(self._git("status", "--porcelain").stdout.strip())
-            if local_dirty:
-                self.done.emit(
-                    f"Git: remote has {ahead} new commit(s) but you have uncommitted local "
-                    "changes.\nCommit and push your work first, then pull manually.",
-                    True,
-                )
-                return
+            old_head = self._git("rev-parse", "HEAD").stdout.strip()
 
+            # No whole-repo dirty check: the repo may contain unrelated local
+            # changes. A fast-forward pull only refuses if a local change would
+            # be overwritten, which git reports below.
             r = self._git("pull", "--ff-only", timeout=60)
             if r.returncode == 0:
                 self.done.emit(f"Git: pulled {ahead} new commit(s).", False)
+                if old_head and not self._app_rel.startswith(".."):
+                    log = self._git("log", "--format=%h %s (%an)",
+                                    f"{old_head}..HEAD", "--", self._app_rel)
+                    subjects = [l for l in log.stdout.splitlines() if l.strip()]
+                    if subjects:
+                        self.code_updated.emit(subjects)
+            elif "would be overwritten" in r.stderr:
+                self.done.emit(
+                    f"Git: remote has {ahead} new commit(s), but they change files you "
+                    "have edited locally.\nCommit and push your work first, then reopen the app.",
+                    True,
+                )
             elif "CONFLICT" in r.stdout + r.stderr:
                 self.done.emit(
                     "Git pull produced conflicts.\n"
@@ -1985,26 +2030,38 @@ class GitPullWorker(QThread):
 
 
 class GitCommitPushWorker(QThread):
-    """Stage all annotation changes, commit with a message, and push."""
+    """Commit and push ONLY the changed annotation files of the open dataset.
+
+    Files are staged and committed by explicit path; nothing else in the
+    repository (other folders, other staged changes, untracked files outside
+    the annotation folder) is touched.
+    """
     progress = pyqtSignal(str)
     done = pyqtSignal(bool, str)   # (success, message)
 
-    def __init__(self, root: str, message: str, parent=None):
+    def __init__(self, root: str, message: str, pathspecs: list, parent=None):
         super().__init__(parent)
         self._git = _GitRun(root)
         self._message = message
+        self._pathspecs = pathspecs
 
     def run(self):
         try:
-            self.progress.emit("Staging changes…")
-            # Stage everything under LOCO 3D/LOCO_3D (annotations + any other tracked files)
-            r = self._git("add", "--", "LOCO 3D/LOCO_3D/")
+            self.progress.emit("Finding changed annotation files…")
+            files = _annotation_changes(self._git, self._pathspecs)
+            if not files:
+                self.done.emit(True, "Nothing to commit — annotations already up to date.")
+                return
+
+            self.progress.emit(f"Staging {len(files)} annotation file(s)…")
+            r = self._git("add", "--", *files)
             if r.returncode != 0:
                 self.done.emit(False, f"git add failed:\n{r.stderr.strip()}")
                 return
 
             self.progress.emit("Committing…")
-            r = self._git("commit", "-m", self._message)
+            # Commit only these paths, even if something else is staged
+            r = self._git("commit", "-m", self._message, "--only", "--", *files)
             if r.returncode != 0:
                 if "nothing to commit" in r.stdout + r.stderr:
                     self.done.emit(True, "Nothing to commit — already up to date.")
@@ -2012,35 +2069,32 @@ class GitCommitPushWorker(QThread):
                 self.done.emit(False, f"git commit failed:\n{r.stderr.strip()}")
                 return
 
-            remotes = [
-                l.strip() for l in self._git("remote").stdout.splitlines() if l.strip()
-            ]
-            if not remotes:
-                self.done.emit(True, "Annotations committed (no remote configured).")
+            if not self._git("remote").stdout.strip():
+                self.done.emit(True, f"Committed {len(files)} annotation file(s) (no remote configured).")
                 return
 
-            # Pull --rebase before pushing so we don't get rejected if a
-            # teammate pushed while the app was open.
-            self.progress.emit("Syncing with remote before push…")
-            r = self._git("pull", "--rebase", "origin", "main", timeout=90)
+            self.progress.emit("Pushing…")
+            r = self._git("push", timeout=90)
+            if r.returncode != 0 and ("rejected" in r.stderr or "fetch first" in r.stderr):
+                # A teammate pushed meanwhile: rebase our commit on top and retry.
+                # --autostash only parks *tracked* local changes, never untracked files.
+                self.progress.emit("Remote has new commits — syncing…")
+                p = self._git("pull", "--rebase", "--autostash", timeout=120)
+                if p.returncode != 0:
+                    self._git("rebase", "--abort")
+                    self.done.emit(
+                        False,
+                        "Your annotations are committed locally, but syncing with the remote "
+                        "failed:\n" + p.stderr.strip()
+                        + "\nPush from a terminal, or ask for help.",
+                    )
+                    return
+                self.progress.emit("Pushing…")
+                r = self._git("push", timeout=90)
             if r.returncode != 0:
-                self.done.emit(
-                    False,
-                    "git pull --rebase failed before push:\n" + r.stderr.strip()
-                    + "\nResolve conflicts in a terminal, then reopen the app.",
-                )
-                return
-
-            errors = []
-            for i, remote in enumerate(remotes):
-                self.progress.emit(f"Pushing to {remote}… ({i+1}/{len(remotes)})")
-                r = self._git("push", "--set-upstream", remote, "main", timeout=90)
-                if r.returncode != 0:
-                    errors.append(f"{remote}: {r.stderr.strip()}")
-            if errors:
-                self.done.emit(False, "git push failed for:\n" + "\n".join(errors))
+                self.done.emit(False, "Committed locally, but git push failed:\n" + r.stderr.strip())
             else:
-                self.done.emit(True, "Annotations committed and pushed successfully.")
+                self.done.emit(True, f"Committed and pushed {len(files)} annotation file(s).")
 
         except subprocess.TimeoutExpired:
             self.done.emit(False, "Git operation timed out.")
@@ -6192,6 +6246,7 @@ class LabelEditorWindow(QMainWindow):
         self.statusBar().showMessage("Git: checking for updates…")
         self._git_pull_worker = GitPullWorker(self._git_root, parent=self)
         self._git_pull_worker.done.connect(self._on_git_pull_done)
+        self._git_pull_worker.code_updated.connect(self._on_app_code_updated)
         self._git_pull_worker.start()
 
     def _on_git_pull_done(self, message: str, is_error: bool):
@@ -6200,19 +6255,62 @@ class LabelEditorWindow(QMainWindow):
             QMessageBox.warning(self, "Git sync", message)
         elif "pulled" in message:
             # New commits were fetched — refresh the frame list and reload the current frame
-            self._refresh_list(keep_row=self.frame_list.currentRow())
-            if self._current_frame_id:
-                self._coco_frame_cache.pop(self._current_frame_id, None)
-                self._load_frame(self._current_frame_id)
+            fid = self.current_frame_id
+            self._populate_file_list()
+            if fid and not self._dirty:
+                self._coco_frame_cache.pop(fid, None)
+                self._load_frame(fid)
+
+    def _on_app_code_updated(self, subjects: list):
+        """The pull changed the annotator's own code: the running app is outdated."""
+        shown = subjects[:10]
+        more = f"\n… and {len(subjects) - 10} more" if len(subjects) > 10 else ""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Information)
+        box.setWindowTitle("Annotator updated")
+        box.setText("The annotator itself was updated by the latest git pull.\n"
+                    "Restart it to use the new features and fixes.")
+        box.setDetailedText("\n".join(shown) + more)
+        box.setInformativeText("Changes:\n• " + "\n• ".join(
+            s.split(" ", 1)[1] if " " in s else s for s in shown[:5]))
+        restart = box.addButton("Restart now", QMessageBox.AcceptRole)
+        box.addButton("Later", QMessageBox.RejectRole)
+        box.exec_()
+        if box.clickedButton() is restart:
+            if self._dirty and not self._check_unsaved():
+                return
+            try:
+                self.plotter.close()
+            except Exception:
+                pass
+            os.execv(sys.executable, [sys.executable] + sys.argv)
+
+    def _annotation_pathspecs(self) -> list:
+        """Repo-relative paths of the open dataset's annotation data:
+        the annotation folder and users.json. Nothing else is ever committed."""
+        if not self._git_root:
+            return []
+        root = os.path.realpath(self._git_root)
+        paths = []
+        ann_dir = self._annotations_dir or self.labels_dir
+        if ann_dir:
+            paths.append(ann_dir)
+        if self._dataset_root:
+            paths.append(_users_path(self._dataset_root))
+        rel = []
+        for pth in paths:
+            r = os.path.relpath(os.path.realpath(pth), root)
+            if not r.startswith(".."):
+                rel.append(r)
+        return rel
 
     def _git_has_annotation_changes(self) -> bool:
-        """Return True if there are staged/unstaged changes under LOCO_3D/."""
+        """True if annotation files of the open dataset changed (not the whole repo)."""
         if not self._git_root:
             return False
         try:
-            git = _GitRun(self._git_root)
-            r = git("status", "--porcelain", "--", "LOCO 3D/LOCO_3D/")
-            return bool(r.stdout.strip())
+            return bool(_annotation_changes(_GitRun(self._git_root),
+                                            self._annotation_pathspecs()))
         except Exception:
             return False
 
@@ -6234,7 +6332,8 @@ class LabelEditorWindow(QMainWindow):
         layout.addWidget(bar)
         dlg.setWindowFlags(dlg.windowFlags() & ~Qt.WindowCloseButtonHint)
 
-        worker = GitCommitPushWorker(self._git_root, msg, parent=self)
+        worker = GitCommitPushWorker(self._git_root, msg,
+                                     self._annotation_pathspecs(), parent=self)
         worker.progress.connect(status_label.setText)
         worker.done.connect(lambda ok, m: (
             dlg.accept() if ok else (
