@@ -19,6 +19,7 @@ from PyQt5.QtGui import (
     QTransform,
 )
 from PIL import Image as _PIL_Image
+from _screen_fit import fit_to_screen
 
 HANDLE_R = 6
 SNAP_R   = 16   # scene-px: distance to first point that triggers loop-close
@@ -573,7 +574,7 @@ class MaskEditDialog(QDialog):
                  parent=None):
         super().__init__(parent)
         self.setWindowTitle(f"Edit Masks — {frame_id}")
-        self.resize(1280, 820)
+        fit_to_screen(self, 1280, 820)
 
         self._frame_id      = frame_id
         self._rgb_path      = rgb_path

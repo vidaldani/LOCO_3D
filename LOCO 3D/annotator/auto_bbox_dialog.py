@@ -24,6 +24,7 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal, QEvent
 from PyQt5.QtGui import QPixmap, QImage
 
+from _screen_fit import fit_to_screen
 from pose_estimation_pipeline import (
     apply_hist_depth_filter,
     estimate_3d_pose,
@@ -156,7 +157,8 @@ class AutoBBoxValidationDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Autonomous 3D BB — Validation")
         self.setModal(True)
-        self.setMinimumSize(700, 600)
+        # Fit the screen (laptops): preferred 1100x800, never larger than the screen
+        fit_to_screen(self, 1100, 800, min_w=560, min_h=420)
 
         self._load_fn   = load_fn
         self._n_frames  = n_frames
@@ -330,7 +332,9 @@ class AutoBBoxValidationDialog(QDialog):
 
         self._img_label = QLabel()
         self._img_label.setAlignment(Qt.AlignCenter)
-        self._img_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        # Ignored both ways: the shown pixmap must never force the dialog bigger
+        self._img_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self._img_label.setMinimumSize(80, 60)
         layout.addWidget(self._img_label, stretch=1)
 
         # ── Method selector ──────────────────────────────────────────
@@ -410,7 +414,8 @@ class AutoBBoxValidationDialog(QDialog):
 
         self._masks_img_label = QLabel()
         self._masks_img_label.setAlignment(Qt.AlignCenter)
-        self._masks_img_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        self._masks_img_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self._masks_img_label.setMinimumSize(80, 60)
         self._masks_img_label.installEventFilter(self)
         split.addWidget(self._masks_img_label, stretch=3)
 
@@ -584,8 +589,7 @@ class AutoBBoxValidationDialog(QDialog):
         w = self._img_label.width()
         h = self._img_label.height()
         if w <= 0 or h <= 0:
-            self._img_label.setPixmap(pix)
-            return
+            return                           # deferred: showEvent rescales once sized
         self._img_label.setPixmap(pix.scaled(w, h, Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
     def _refresh_masks_image(self):
@@ -687,7 +691,8 @@ class AutoBBoxValidationDialog(QDialog):
         overlay_col.addWidget(QLabel("Depth mask on image:"))
         self._overlay_label = QLabel()
         self._overlay_label.setAlignment(Qt.AlignCenter)
-        self._overlay_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        self._overlay_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self._overlay_label.setMinimumSize(80, 60)
         self._overlay_label.setStyleSheet("background-color: #1a1a2e; border: 1px solid #3c3c3c;")
         overlay_col.addWidget(self._overlay_label, stretch=1)
         h_split.addLayout(overlay_col, stretch=1)

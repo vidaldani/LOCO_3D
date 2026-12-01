@@ -15,6 +15,7 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QSize
 from PyQt5.QtGui import QPixmap, QColor, QFont
+from _screen_fit import fit_to_screen
 
 try:
     import pyvista as pv
@@ -356,7 +357,7 @@ class EvalWindow(QMainWindow):
                  style_sheet: str, annotator_dir: str, parent=None):
         super().__init__(parent)
         self.setWindowTitle("LOCO3D — Evaluation")
-        self.resize(1600, 900)
+        fit_to_screen(self, 1600, 900)
         self.setStyleSheet(style_sheet)
 
         self._dataset_root      = dataset_root
