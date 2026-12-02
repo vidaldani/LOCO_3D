@@ -3791,11 +3791,17 @@ class LabelEditorWindow(QMainWindow):
                 seg = txt_segs[best_li]
             new_anns.append(self._internal_obj_to_coco(obj, ann_id, seg))
 
+        # Keep frame-level metadata already in the file (verified_by/at, flag,
+        # review, ...) — rebuilding from scratch used to wipe it on every save.
+        kept = ({k: v for k, v in doc.items()
+                 if k not in ("file_name", "width", "height", "annotations")}
+                if isinstance(doc, dict) else {})
         frame_doc = {
             "file_name":   f"{frame_id}.png",
             "width":       img_w,
             "height":      img_h,
             "annotations": new_anns,
+            **kept,
         }
         if self._current_user:
             frame_doc["annotated_by"] = self._current_user["username"]
