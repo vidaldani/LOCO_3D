@@ -335,7 +335,7 @@
         "center": {
           "x": 0.109,
           "y": 0.107,
-          "z": 2.144000000000001
+          "z": 2.144
         },
         "dimensions": {
           "height": 0.4,
@@ -429,7 +429,7 @@
         "center": {
           "x": 0.079,
           "y": -0.717,
-          "z": 2.1240000000000014
+          "z": 2.124
         },
         "dimensions": {
           "height": 0.4,
@@ -443,13 +443,5 @@
     }
   ],
   "annotated_by": "dan.vidal",
-  "annotated_at": "2026-11-24T12:07:51",
-  "review": {
-    "reviewer": "dan.vidal",
-    "reviewed_at": "2026-11-24T12:31:24",
-    "items": [],
-    "for": "bo.shi"
-  },
-  "verified_by": "dan.vidal",
-  "verified_at": "2026-11-24T12:31:24"
+  "annotated_at": "2026-12-02T15:23:13"
 }
