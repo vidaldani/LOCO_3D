@@ -213,9 +213,9 @@
       "iscrowd": 0,
       "bbox_3d": {
         "center": {
-          "x": 0.4870000000000002,
+          "x": 0.487,
           "y": -0.145,
-          "z": 3.332000000000002
+          "z": 3.332
         },
         "dimensions": {
           "height": 1.0,
@@ -430,9 +430,9 @@
       "iscrowd": 0,
       "bbox_3d": {
         "center": {
-          "x": 1.1540000000000001,
+          "x": 1.154,
           "y": -0.207,
-          "z": 2.9000000000000004
+          "z": 2.9
         },
         "dimensions": {
           "height": 0.135,
@@ -728,7 +728,7 @@
     }
   ],
   "annotated_by": "dan.vidal",
-  "annotated_at": "2026-12-02T13:47:30",
+  "annotated_at": "2026-12-03T14:20:03",
   "verified_by": "dan.vidal",
   "verified_at": "2026-12-02T13:47:23"
 }
