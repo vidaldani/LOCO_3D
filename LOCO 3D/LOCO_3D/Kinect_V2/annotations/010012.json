@@ -56,9 +56,9 @@
       "iscrowd": 0,
       "bbox_3d": {
         "center": {
-          "x": 0.28300000000000014,
+          "x": 0.283,
           "y": -0.125,
-          "z": 3.065999999999997
+          "z": 3.066
         },
         "dimensions": {
           "height": 1.0,
@@ -175,11 +175,11 @@
       "bbox_3d": {
         "center": {
           "x": 1.807,
-          "y": -0.269,
-          "z": 2.4579999999999975
+          "y": -0.249,
+          "z": 2.458
         },
         "dimensions": {
-          "height": 0.442,
+          "height": 0.34,
           "width": 0.8,
           "length": 1.2
         },
@@ -364,11 +364,11 @@
       "bbox_3d": {
         "center": {
           "x": 1.797,
-          "y": -0.635,
+          "y": -0.625,
           "z": 2.481
         },
         "dimensions": {
-          "height": 0.478,
+          "height": 0.34,
           "width": 0.8,
           "length": 1.2
         },
@@ -411,7 +411,7 @@
           "z": 2.483
         },
         "dimensions": {
-          "height": 0.521,
+          "height": 0.34,
           "width": 0.8,
           "length": 1.2
         },
@@ -464,11 +464,11 @@
       }
     }
   ],
-  "annotated_by": "dan.vidal",
-  "annotated_at": "2026-11-24T15:29:23",
+  "annotated_by": "bo.shi",
+  "annotated_at": "2026-12-03T11:03:20",
   "review": {
     "reviewer": "dan.vidal",
-    "reviewed_at": "2026-11-25T11:50:08",
+    "reviewed_at": "2026-12-05T11:20:59",
     "items": [
       {
         "comment": "Please, avoid merging the 3D BB of stacked objects, they should be one on top of the other",
