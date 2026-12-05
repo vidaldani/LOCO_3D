@@ -468,7 +468,7 @@
   "annotated_at": "2026-12-03T11:03:20",
   "review": {
     "reviewer": "dan.vidal",
-    "reviewed_at": "2026-12-05T11:20:59",
+    "reviewed_at": "2026-12-05T10:53:19",
     "items": [
       {
         "comment": "Please, avoid merging the 3D BB of stacked objects, they should be one on top of the other",
