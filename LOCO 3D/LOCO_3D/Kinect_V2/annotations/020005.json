@@ -89,5 +89,9 @@
     }
   ],
   "annotated_by": "bo.shi",
-  "annotated_at": "2026-11-12T18:11:39"
+  "annotated_at": "2026-11-12T18:11:39",
+  "flagged": true,
+  "flag_comment": "12.7",
+  "flagged_at": "2026-12-07T23:06:34",
+  "flagged_by": "bo.shi"
 }
