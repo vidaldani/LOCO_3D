@@ -443,5 +443,33 @@
     }
   ],
   "annotated_by": "dan.vidal",
-  "annotated_at": "2026-12-02T15:23:13"
+  "annotated_at": "2026-12-02T15:23:13",
+  "review": {
+    "reviewer": "dan.vidal",
+    "reviewed_at": "2026-12-05T11:23:36",
+    "items": [
+      {
+        "comment": "The mask of the pallet truck is wrong, it partially overlaps with the stillage above",
+        "object_index": 1,
+        "resolve_comment": "Fixed",
+        "resolved": true,
+        "type": "Mask"
+      },
+      {
+        "comment": "The two Stillage boxes on top of the pallet truck are unlabeled",
+        "object_index": null,
+        "resolve_comment": "Job done",
+        "resolved": true,
+        "type": "General"
+      },
+      {
+        "comment": "The mask is wrong, it includes parts of the box bellow",
+        "object_index": 0,
+        "resolve_comment": "",
+        "resolved": true,
+        "type": "Mask"
+      }
+    ],
+    "for": "bo.shi"
+  }
 }
