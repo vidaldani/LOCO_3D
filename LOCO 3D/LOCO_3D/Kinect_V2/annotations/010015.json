@@ -5,7 +5,7 @@
   "annotations": [
     {
       "id": 1,
-      "category_id": 4,
+      "category_id": 2,
       "bbox": [
         721,
         0,
@@ -80,16 +80,16 @@
       "iscrowd": 0,
       "bbox_3d": {
         "center": {
-          "x": -0.038,
-          "y": -0.259,
-          "z": 3.344
+          "x": 0.22,
+          "y": -0.42900000000000016,
+          "z": 2.559
         },
         "dimensions": {
-          "height": 1.2,
-          "width": 0.974,
-          "length": 2.152
+          "height": 1.46,
+          "width": 0.55,
+          "length": 1.375
         },
-        "yaw": -0.09948376736367678,
+        "yaw": 0.17453292519943295,
         "rx": 0.0,
         "rz": 0.0
       }
@@ -472,5 +472,5 @@
     }
   ],
   "annotated_by": "dan.vidal",
-  "annotated_at": "2026-12-07T11:39:02"
+  "annotated_at": "2026-12-07T12:43:28"
 }
