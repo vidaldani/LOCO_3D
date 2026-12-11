@@ -6303,6 +6303,17 @@ class LabelEditorWindow(QMainWindow):
             paths.append(ann_dir)
         if self._dataset_root:
             paths.append(_users_path(self._dataset_root))
+            # Also the users.json of sibling sensor folders (e.g. a project
+            # created for Realsense_D435 while Kinect_V2 is open at exit), so
+            # a new project's user list is never left untracked.
+            parent = os.path.dirname(os.path.normpath(self._dataset_root))
+            try:
+                for name in sorted(os.listdir(parent)):
+                    up = _users_path(os.path.join(parent, name))
+                    if os.path.isfile(up) and up not in paths:
+                        paths.append(up)
+            except OSError:
+                pass
         rel = []
         for pth in paths:
             r = os.path.relpath(os.path.realpath(pth), root)
