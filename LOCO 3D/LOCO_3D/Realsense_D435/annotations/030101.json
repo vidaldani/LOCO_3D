@@ -66,16 +66,16 @@
       "iscrowd": 0,
       "bbox_3d": {
         "center": {
-          "x": 1.0335716225131377,
-          "y": 0.7632243007405967,
-          "z": 3.537000036239624
+          "x": 1.104,
+          "y": 0.9330000000000002,
+          "z": 3.537
         },
         "dimensions": {
           "height": 0.144,
           "width": 1.2,
           "length": 0.8
         },
-        "yaw": -0.0,
+        "yaw": 0.0,
         "rx": 0.0,
         "rz": 0.0
       }
@@ -84,5 +84,7 @@
   "meta": {
     "annotated_by": "dan.vidal",
     "annotated_at": "2026-08-13T13:32:28"
-  }
+  },
+  "annotated_by": "Mridhula",
+  "annotated_at": "2026-12-11T14:36:02"
 }
