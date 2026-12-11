@@ -1,0 +1,11 @@
+[
+  {
+    "username": "Mridhula",
+    "role": "annotator"
+  },
+  {
+    "username": "danvidal",
+    "role": "admin",
+    "password_hash": "pbkdf2_sha256$200000$73078821a7a7bd7edc3b0c09fbf56d9a$38ef182fe0fe675daf2cf70cbfec42517c18c9122208fd9b9beecc6b7c5c3888"
+  }
+]
