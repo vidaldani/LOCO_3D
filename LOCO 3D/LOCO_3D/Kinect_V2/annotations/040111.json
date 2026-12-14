@@ -30,12 +30,12 @@
       "iscrowd": 0,
       "bbox_3d": {
         "center": {
-          "x": 1.656,
+          "x": 1.706,
           "y": 0.264,
-          "z": 1.435
+          "z": 1.445
         },
         "dimensions": {
-          "height": 0.14700000000000002,
+          "height": 0.147,
           "width": 0.8,
           "length": 1.2
         },
@@ -169,5 +169,5 @@
     }
   ],
   "annotated_by": "bo.shi",
-  "annotated_at": "2026-11-13T22:03:16"
+  "annotated_at": "2026-12-14T11:16:11"
 }

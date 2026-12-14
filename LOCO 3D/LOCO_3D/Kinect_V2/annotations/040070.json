@@ -33,7 +33,7 @@
           "z": 1.572
         },
         "dimensions": {
-          "height": 0.113,
+          "height": 0.14300000000000002,
           "width": 0.8,
           "length": 1.2
         },
@@ -87,5 +87,5 @@
     }
   ],
   "annotated_by": "bo.shi",
-  "annotated_at": "2026-11-13T21:51:01"
+  "annotated_at": "2026-12-14T11:08:21"
 }
